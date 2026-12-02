@@ -1,3 +1,4 @@
 legacy/
 target/
 .DS_Store
+.claude/
