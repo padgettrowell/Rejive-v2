@@ -65,3 +65,9 @@ _Avoid_: Exclusive mode, hog mode, audiophile mode, exact mode
 **Signal path**:
 The route a Track's audio takes from file to device, shown so the user can see whether it was resampled or arrived bit-perfect.
 _Avoid_: Format info, status line
+
+### Setup
+
+**Portable mode**:
+Running Rejive with all of its saved state kept in a data folder beside the program instead of the user's OS profile; switched on by the user creating that folder.
+_Avoid_: Portable install, local mode
