@@ -22,6 +22,10 @@ _Avoid_: Music folder, root, source, watch folder
 A user-triggered pass over the Library folders that brings the Library up to date with what is on disk.
 _Avoid_: Refresh, sync, import
 
+**Unreachable**:
+The state of a Library folder that cannot currently be read, such as an unmounted network share; its Tracks are kept, not removed.
+_Avoid_: Offline, disconnected, missing
+
 **Missing**:
 The state of a Track in the Queue or a Playlist whose file no longer exists at its path.
 _Avoid_: Broken, dead, orphaned
