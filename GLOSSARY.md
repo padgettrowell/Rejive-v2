@@ -7,12 +7,24 @@ A minimal desktop music player for Windows and macOS: a lightweight Library to f
 ### Music
 
 **Track**:
-A single playable audio file.
+A single playable audio file, identified by its path.
 _Avoid_: Song, file, item
 
 **Library**:
-The indexed set of Tracks found under the user's chosen music folders, kept so music can be found without rescanning the disk.
+The indexed set of Tracks found under the Library folders, kept so music can be found without reading the disk each time.
 _Avoid_: Collection, catalogue, database
+
+**Library folder**:
+A folder the user has added to the Library; every Track beneath it belongs to the Library.
+_Avoid_: Music folder, root, source, watch folder
+
+**Rescan**:
+A user-triggered pass over the Library folders that brings the Library up to date with what is on disk.
+_Avoid_: Refresh, sync, import
+
+**Missing**:
+The state of a Track in the Queue or a Playlist whose file no longer exists at its path.
+_Avoid_: Broken, dead, orphaned
 
 **Playlist**:
 A named, saved, ordered list of Tracks that the user keeps in the Library.
