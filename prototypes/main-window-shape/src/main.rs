@@ -14,8 +14,9 @@ use rune::tok::{self, Theme, radius, space, type_};
 use rune::{App, AppSpec, Color, Cursor, Cx, El, Icon, Key, KeyEvent, Titlebar, Tx, col, el, icon, row, text};
 
 const TITLEBAR_H: f32 = 32.0;
-const NAMES: [&str; 3] = ["A · Compact", "B · Browser", "C · Queue-first"];
-const SIZES: [(f32, f32); 3] = [(380.0, 620.0), (1180.0, 720.0), (860.0, 680.0)];
+const NAMES: [&str; 4] = ["A · Compact", "B · Browser", "C · Queue-first", "A2 · Compact, settled"];
+const SIZES: [(f32, f32); 4] = [(380.0, 620.0), (1180.0, 720.0), (860.0, 680.0), (400.0, 760.0)];
+const N: usize = 4;
 
 // ---------- fake data ----------
 
@@ -100,11 +101,16 @@ struct State {
     album: Option<usize>,
     // C
     palette: bool,
+    // A2
+    show_queue: bool,
+    show_library: bool,
+    stacked: bool,
+    query: &'static str,
 }
 
 fn state() -> State {
-    let variant = match std::env::var("REJIVE_VARIANT").ok().as_deref() { Some("b") => 1, Some("c") => 2, _ => 0 };
-    State { variant, queue: queue(), current: 3, playing: true, random: false, on_top: false, tab: Tab::Queue, artist: Some(0), album: Some(0), palette: false }
+    let variant = match std::env::var("REJIVE_VARIANT").ok().as_deref() { Some("b") => 1, Some("c") => 2, Some("a") => 0, _ => 3 };
+    State { variant, queue: queue(), current: 3, playing: true, random: false, on_top: false, tab: Tab::Queue, artist: Some(0), album: Some(0), palette: false, show_queue: true, show_library: true, stacked: false, query: "" }
 }
 
 // ---------- shared bits (small on purpose; each variant owns its layout) ----------
@@ -408,15 +414,158 @@ fn palette(t: &Theme, accent: Color) -> El {
         .child(row().pin(Some(0.0), Some(90.0), Some(0.0), None).w_full().center().child(panel))
 }
 
+// ---------- A2: Compact, as settled in Main window shape ----------
+
+static QUEUE_IC: Icon = Icon { name: "p-queue", view: 16.0, body: r#"<path d="M2.5 4H13.5M2.5 8H13.5M2.5 12H9.5" stroke="currentColor" stroke-width="1.4" fill="none"/>"# };
+static LIBRARY_IC: Icon = Icon { name: "p-library", view: 16.0, body: r#"<path d="M3 2.5V13.5M6 2.5V13.5M9 3L12.5 13" stroke="currentColor" stroke-width="1.4" fill="none"/>"# };
+static STACKED_IC: Icon = Icon { name: "p-stacked", view: 16.0, body: r#"<rect x="2.5" y="2.5" width="11" height="4.5" rx="1" stroke="currentColor" stroke-width="1.3" fill="none"/><rect x="2.5" y="9" width="11" height="4.5" rx="1" stroke="currentColor" stroke-width="1.3" fill="none"/>"# };
+static TABBED_IC: Icon = Icon { name: "p-tabbed", view: 16.0, body: r#"<path d="M2.5 13.5V4.5H7.5V2.5H13.5V13.5Z M2.5 4.5H13.5" stroke="currentColor" stroke-width="1.3" fill="none"/>"# };
+static GEAR: Icon = Icon { name: "p-gear", view: 16.0, body: r#"<circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 1.5V3.5M8 12.5V14.5M1.5 8H3.5M12.5 8H14.5M3.4 3.4L4.8 4.8M11.2 11.2L12.6 12.6M3.4 12.6L4.8 11.2M11.2 4.8L12.6 3.4" stroke="currentColor" stroke-width="1.3"/>"# };
+
+static PLAYLISTS: &[(&str, usize)] = &[("Sunday morning", 14), ("Late night", 9), ("Running", 31)];
+
+fn variant_a2(s: &State, cx: &mut Cx<State>, t: &Theme, accent: Color) -> El {
+    let insets = cx.chrome_insets();
+    // Titlebar band: drag area only. Windows gets a Settings gear; macOS uses Rejive › Settings….
+    let mut band = row().key("titlebar").w_full().h(TITLEBAR_H).center_y().window_drag().pl(insets.leading + space::S3).pr(insets.trailing + space::S2).child(el().grow(1.0));
+    if cfg!(target_os = "windows") {
+        band = band.child(ibtn("settings".into(), &GEAR, 14.0, t.text_secondary, "Settings", |_, _| {}));
+    }
+
+    let player = if s.queue.is_empty() {
+        col().w_full().px(space::S3).gap(space::S2)
+            .child(row().w_full().gap(space::S3).center_y().child(el().size(64.0, 64.0).radius(radius::SM).fill(t.card).border(1.0, t.card_border))
+                .child(text("Nothing playing").font(type_::TITLE).color(t.text_secondary)))
+            .child(seek(t, accent, 0.0, 4.0))
+            .child(row().w_full().center_y().child(modes(s, t, accent)).child(el().grow(1.0)).child(transport(s, t, accent, 14.0)).child(el().grow(1.0)).child(volume(t, accent, 50.0)))
+            .child(row().w_full().center_y().child(el().grow(1.0)).child(panel_toggles(s, t, accent)))
+    } else {
+        let e = &s.queue[s.current];
+        col().w_full().px(space::S3).gap(space::S2)
+            .child(row().w_full().gap(space::S3).center_y()
+                .child(art(album(e).hue, 64.0))
+                .child(col().grow(1.0).min_w(0.0).gap(2.0)
+                    .child(text(title(e)).font(type_::TITLE).color(t.text).truncate())
+                    .child(text(LIBRARY[e.artist].name).font(type_::BODY).color(t.text_secondary).truncate())
+                    .child(text(album(e).title).font(type_::LABEL).color(t.text_secondary).truncate())))
+            .child(seek(t, accent, 0.38, 4.0))
+            .child(row().w_full().child(text("2:23").font(type_::LABEL).color(t.text_secondary)).child(el().grow(1.0)).child(text(mmss(secs(e))).font(type_::LABEL).color(t.text_secondary)))
+            .child(row().w_full().center_y().child(modes(s, t, accent)).child(el().grow(1.0)).child(transport(s, t, accent, 14.0)).child(el().grow(1.0)).child(volume(t, accent, 50.0)))
+            .child(row().w_full().center_y().gap(space::S2).child(el().grow(1.0).min_w(0.0).child(signal_path(t))).child(panel_toggles(s, t, accent)))
+    };
+
+    let mut root = col().w_full().h_full().fill(t.bg).child(band).child(player.pb(space::S2));
+    match (s.show_queue, s.show_library) {
+        (false, false) => root = root.child(el().w_full().grow(1.0).center().child(text("Mini player: the window shrinks to here and can't be resized").font(type_::LABEL).color(t.text_secondary))),
+        (true, false) => root = root.child(panel(t, "QUEUE", a2_queue(s, t, accent))),
+        (false, true) => root = root.child(panel(t, "LIBRARY", a2_library(s, t, accent))),
+        (true, true) if s.stacked => {
+            root = root.child(panel(t, "QUEUE", a2_queue(s, t, accent)))
+                .child(row().key("splitter").w_full().h(8.0).center().cursor(Cursor::Pointer).child(el().w(36.0).h(3.0).radius(1.5).fill(t.separator)))
+                .child(panel(t, "LIBRARY", a2_library(s, t, accent)));
+        }
+        (true, true) => {
+            let tab = |key: &'static str, label: &str, which: Tab| {
+                let on = s.tab == which;
+                el().key(key).role("tab").grow(1.0).py(6.0).center().radius(radius::SM).cursor(Cursor::Pointer)
+                    .fill(if on { t.card } else { Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } })
+                    .child(text(label).font(type_::LABEL).color(if on { t.text } else { t.text_secondary }))
+                    .on_press_tx(move |s: &mut State, _| s.tab = which)
+            };
+            let tabs = row().w_full().padding(3.0).radius(radius::MD).fill(t.control_track)
+                .child(tab("tab-queue", "Queue", Tab::Queue)).child(tab("tab-library", "Library", Tab::Library));
+            let body = if s.tab == Tab::Queue { a2_queue(s, t, accent) } else { a2_library(s, t, accent) };
+            root = root.child(col().w_full().grow(1.0).min_h(0.0).px(space::S3).pb(space::S3).gap(space::S2).child(tabs).child(body));
+        }
+    }
+    root
+}
+
+fn panel_toggles(s: &State, t: &Theme, accent: Color) -> El {
+    row().gap(2.0).center_y()
+        .child(toggle("show-queue", &QUEUE_IC, s.show_queue, t, accent, "Show Queue (⌘1)", |s, _| s.show_queue = !s.show_queue))
+        .child(toggle("show-library", &LIBRARY_IC, s.show_library, t, accent, "Show Library (⌘2)", |s, _| s.show_library = !s.show_library))
+        .child(ibtn("arrangement".into(), if s.stacked { &STACKED_IC } else { &TABBED_IC }, 15.0, t.text_secondary, "Tabbed or stacked", |s, _| s.stacked = !s.stacked))
+}
+
+/// A stacked panel: a small header, then its body. Each takes an equal share (the splitter would move it).
+fn panel(t: &Theme, label: &str, body: El) -> El {
+    col().w_full().grow(1.0).min_h(0.0).px(space::S3).pb(space::S2).gap(space::S1)
+        .child(row().w_full().h(22.0).center_y().child(section(t, label)))
+        .child(body)
+}
+
+fn a2_queue(s: &State, t: &Theme, accent: Color) -> El {
+    if s.queue.is_empty() {
+        return col().w_full().grow(1.0).center().gap(space::S3).border(1.0, t.card_border).radius(radius::LG)
+            .child(text("Drop music here, or find it in the Library").font(type_::BODY).color(t.text_secondary))
+            .child(pill_btn(t, "Open Library").on_press_tx(|s: &mut State, _| { s.show_library = true; s.tab = Tab::Library; }));
+    }
+    let rows = (0..s.queue.len()).map(|i| {
+        let e = &s.queue[i];
+        let cur = i == s.current;
+        let name_color = if e.missing { t.text_secondary } else if cur { accent } else { t.text };
+        let mut r = row().key(format!("q{i}")).w_full().h(26.0).px(space::S2).gap(space::S2).center_y().radius(radius::SM).cursor(Cursor::Pointer)
+            .on_press_tx(move |s: &mut State, _| { s.current = i; s.playing = true; });
+        if cur { r = r.fill(accent.alpha(0.12)); }
+        r.child(el().w(16.0).center().child(if cur { icon(if s.playing { &PLAY } else { &PAUSE }, 10.0).color(accent) } else { text(format!("{}", i + 1)).font(type_::LABEL).color(t.text_secondary) }))
+            .child(text(title(e)).font(type_::BODY).color(name_color).truncate().shrink().min_w(0.0))
+            .child(text(LIBRARY[e.artist].name).font(type_::BODY).color(t.text_secondary).truncate().grow(1.0).shrink().min_w(0.0))
+            .child(if e.missing { text("Missing").font(type_::LABEL).color(Color { r: 0.85, g: 0.45, b: 0.35, a: 1.0 }) } else { text(mmss(secs(e))).font(type_::LABEL).color(t.text_secondary) })
+    });
+    col().w_full().grow(1.0).min_h(0.0).gap(space::S1)
+        .child(col().key("queue").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).gap(1.0).children(rows))
+        .child(queue_footer(s, t))
+}
+
+fn a2_library(s: &State, t: &Theme, accent: Color) -> El {
+    // Below the top level, the original A drill-down (Artists › Artist › Album), which has its own search box.
+    if s.query.is_empty() && s.artist.is_some() { return library_drill(s, t, accent); }
+    let search = if s.query.is_empty() {
+        search_box(t, "Search title, artist, album", None)
+    } else {
+        row().key("search").w_full().h(30.0).px(space::S2).gap(space::S2).center_y().radius(radius::MD).fill(t.card).border(1.0, accent)
+            .child(icon(&SEARCH, 13.0).color(t.text_secondary)).child(text(s.query).font(type_::BODY).color(t.text)).child(el().w(1.5).h(14.0).fill(accent))
+    };
+    let mut c = col().w_full().grow(1.0).min_h(0.0).gap(space::S2).child(search);
+    if !s.query.is_empty() {
+        let hit = |top: &str, sub: &str, hue: Option<u8>| {
+            let mut r = row().w_full().h(38.0).px(space::S2).gap(space::S3).center_y().radius(radius::SM);
+            if let Some(h) = hue { r = r.child(art(h, 28.0)); }
+            r.child(col().grow(1.0).min_w(0.0).child(text(top).font(type_::BODY).color(t.text).truncate()).child(text(sub).font(type_::LABEL).color(t.text_secondary).truncate()))
+        };
+        return c.child(col().w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).gap(2.0)
+            .child(section(t, "ARTISTS")).child(hit("Radiohead", "2 Albums", None))
+            .child(section(t, "ALBUMS")).child(hit("In Rainbows", "Radiohead · 2007", Some(5))).child(hit("Kid A", "Radiohead · 2000", Some(6)))
+            .child(section(t, "TRACKS")).child(hit("Weird Fishes/Arpeggi", "Radiohead · In Rainbows", None)).child(hit("Everything in Its Right Place", "Radiohead · Kid A", None)));
+    }
+    {
+        // Top level: Playlists first, then Artists. Rescan progress would show as a thin line here.
+        let mut list = col().w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default()).gap(1.0).child(section(t, "PLAYLISTS"));
+        for (i, (name, n)) in PLAYLISTS.iter().enumerate() {
+            list = list.child(row().key(format!("pl{i}")).w_full().h(30.0).px(space::S2).center_y().cursor(Cursor::Pointer)
+                .child(text(*name).font(type_::BODY).color(t.text).grow(1.0)).child(text(format!("{n} Tracks")).font(type_::LABEL).color(t.text_secondary)));
+        }
+        list = list.child(el().h(space::S2)).child(section(t, "ARTISTS"));
+        for (i, ar) in LIBRARY.iter().enumerate() {
+            list = list.child(row().key(format!("ar{i}")).w_full().h(30.0).px(space::S2).center_y().cursor(Cursor::Pointer)
+                .child(text(ar.name).font(type_::BODY).color(t.text).grow(1.0)).child(text(format!("{}", ar.albums.len())).font(type_::LABEL).color(t.text_secondary))
+                .on_press_tx(move |s: &mut State, _| { s.artist = Some(i); s.album = None; }));
+        }
+        c = c.child(list);
+    }
+    c
+}
+
 // ---------- switcher + root ----------
 
 fn switcher(s: &State) -> El {
     let ink = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
     let pill = row().key("switcher").gap(space::S2).px(space::S2).py(6.0).radius(18.0).center_y()
         .fill(Color { r: 0.93, g: 0.25, b: 0.55, a: 0.95 }).shadow(4.0, 16.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.35 })
-        .child(ibtn("sw-prev".into(), &LEFT, 14.0, ink, "Previous variant", |s, _| s.variant = (s.variant + 2) % 3))
+        .child(ibtn("sw-prev".into(), &LEFT, 14.0, ink, "Previous variant", |s, _| s.variant = (s.variant + N - 1) % N))
         .child(text(format!("PROTOTYPE  {}", NAMES[s.variant])).font(type_::LABEL).color(ink))
-        .child(ibtn("sw-next".into(), &RIGHT, 14.0, ink, "Next variant", |s, _| s.variant = (s.variant + 1) % 3));
+        .child(ibtn("sw-next".into(), &RIGHT, 14.0, ink, "Next variant", |s, _| s.variant = (s.variant + 1) % N));
     row().pin(None, None, Some(16.0), Some(16.0)).child(pill)
 }
 
@@ -427,6 +576,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body = match s.variant {
         1 => variant_b(s, cx, &t, accent),
         2 => variant_c(s, cx, &t, accent),
+        3 => variant_a2(s, cx, &t, accent),
         _ => variant_a(s, cx, &t, accent),
     };
     el().w_full().h_full().child(body).child(switcher(s))
@@ -435,12 +585,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
     let primary = ev.mods.cmd || ev.mods.ctrl;
     match &ev.key {
-        Key::Text(k) if k == "]" => { s.variant = (s.variant + 1) % 3; true }
-        Key::Text(k) if k == "[" => { s.variant = (s.variant + 2) % 3; true }
+        Key::Text(k) if k == "]" => { s.variant = (s.variant + 1) % N; true }
+        Key::Text(k) if k == "[" => { s.variant = (s.variant + N - 1) % N; true }
         Key::Text(k) if primary && k.eq_ignore_ascii_case("f") => {
-            match s.variant { 0 => s.tab = Tab::Library, 2 => s.palette = true, _ => {} }
+            match s.variant { 0 => s.tab = Tab::Library, 2 => s.palette = true, 3 => { s.show_library = true; s.tab = Tab::Library; s.query = "rad"; } _ => {} }
             true
         }
+        Key::Text(k) if primary && k == "1" && s.variant == 3 => { s.show_queue = !s.show_queue; true }
+        Key::Text(k) if primary && k == "2" && s.variant == 3 => { s.show_library = !s.show_library; true }
         Key::Text(k) if k == " " => { s.playing = !s.playing; true }
         Key::Escape => { s.palette = false; true }
         _ => false,
@@ -456,6 +608,12 @@ fn main() {
             ("b", |s| { s.variant = 1; s.artist = Some(3); s.album = Some(0); }),
             ("c", |s| s.variant = 2),
             ("c-palette", |s| { s.variant = 2; s.palette = true; }),
+            ("a2-tabbed", |s| { s.variant = 3; }),
+            ("a2-stacked", |s| { s.variant = 3; s.stacked = true; s.artist = None; s.album = None; }),
+            ("a2-search", |s| { s.variant = 3; s.tab = Tab::Library; s.query = "rad"; }),
+            ("a2-library-top", |s| { s.variant = 3; s.tab = Tab::Library; s.artist = None; s.album = None; }),
+            ("a2-mini", |s| { s.variant = 3; s.show_queue = false; s.show_library = false; }),
+            ("a2-empty", |s| { s.variant = 3; s.queue.clear(); s.current = 0; }),
         ],
         on_key: Some(on_key),
         ..AppSpec::new("Rejive", SIZES[first], state, view)
