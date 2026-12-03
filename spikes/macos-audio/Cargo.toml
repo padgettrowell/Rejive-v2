@@ -1,0 +1,11 @@
+[package]
+name = "macos-audio-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cpal = "0.18"
+coreaudio-rs = "0.14"
+objc2-core-audio = "0.3"
+objc2-core-audio-types = "0.3"

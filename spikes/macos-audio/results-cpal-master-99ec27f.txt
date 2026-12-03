@@ -1,0 +1,105 @@
+== macOS audio spike, cpal master 99ec27f (0.19.0)
+device: MacBook Pro Speakers (id 84), our pid <pid>
+transport: Ok("bltn")
+nominal rate at start: 48000
+available rates: [44100.0, 48000.0, 88200.0, 96000.0]
+physical format at start: 48000 Hz, 2 ch, 32 bits, flags 0x9 (float)
+SupportsMixing present false settable false value Err(2003332927)
+hog pid at start: -1
+pinned device uid: DeviceId(CoreAudio, "BuiltInSpeakerDevice")
+
+=== A. Without hog mode
+
+-- A1a rate differs from device: cpal stream at 44100 Hz, F32, default-output device
+   device rate: before 48000 -> after build 44100 -> while playing 44100
+   physical format while playing: 44100 Hz, 2 ch, 32 bits, flags 0x9 (float)
+   callback frames in 1s: 44544 (expected ~44100)
+   hog pid while playing: -1
+   device rate after stream dropped: 44100
+
+-- A1b rate differs from device: cpal stream at 44100 Hz, F32, pinned device
+   device rate: before 44100 -> after build 44100 -> while playing 44100
+   physical format while playing: 44100 Hz, 2 ch, 32 bits, flags 0x9 (float)
+   callback frames in 1s: 44032 (expected ~44100)
+   hog pid while playing: -1
+   device rate after stream dropped: 44100
+
+-- A2a i16 stream: cpal stream at 44100 Hz, I16, default-output device
+   device rate: before 44100 -> after build 44100 -> while playing 44100
+   physical format while playing: 44100 Hz, 2 ch, 32 bits, flags 0x9 (float)
+   callback frames in 1s: 44032 (expected ~44100)
+   hog pid while playing: -1
+   device rate after stream dropped: 44100
+
+-- A2b i16 stream: cpal stream at 44100 Hz, I16, pinned device
+   device rate: before 44100 -> after build 44100 -> while playing 44100
+   physical format while playing: 44100 Hz, 2 ch, 32 bits, flags 0x9 (float)
+   callback frames in 1s: 44032 (expected ~44100)
+   hog pid while playing: -1
+   device rate after stream dropped: 44100
+   restored to 48000
+
+=== B. Hog mode
+toggle_hog_mode -> Ok(<pid>); hog pid now <pid> (ours: true)
+system default output id while hogged: Some(0) (ours 84); our id still answers: rate 48000
+cpal default_output_device().id() while hogged: Some(Err(Error { kind: BackendError, message: Some("An error unknown to the coreaudio-rs API occurred, OSStatus: 560947818") }))
+afplay while hogged: exit Some(1), stderr "Error: AudioQueueStart failed (-<pid>)" (listen: was the Ping audible?)
+SupportsMixing while hogged: settable false value Err(2003332927)
+
+-- B1a hogged, rate differs from device: cpal stream at 44100 Hz, F32, default-output device
+   BUILD FAILED: An error unknown to the coreaudio-rs API occurred, OSStatus: 560947818
+
+-- B1b hogged, rate differs from device: cpal stream at 44100 Hz, F32, pinned device
+   device rate: before 48000 -> after build 44100 -> while playing 44100
+   physical format while playing: 44100 Hz, 2 ch, 32 bits, flags 0x9 (float)
+   callback frames in 1s: 44032 (expected ~44100)
+   hog pid while playing: <pid>
+   device rate after stream dropped: 44100
+
+-- B2a hogged, i16: cpal stream at 44100 Hz, I16, default-output device
+   BUILD FAILED: An error unknown to the coreaudio-rs API occurred, OSStatus: 560947818
+
+-- B2b hogged, i16: cpal stream at 44100 Hz, I16, pinned device
+   device rate: before 44100 -> after build 44100 -> while playing 44100
+   physical format while playing: 44100 Hz, 2 ch, 32 bits, flags 0x9 (float)
+   callback frames in 1s: 44544 (expected ~44100)
+   hog pid while playing: <pid>
+   device rate after stream dropped: 44100
+
+-- B3 set nominal rate with coreaudio-rs first, then open cpal at the same rate
+   set_device_sample_rate(96000) -> Ok(()); rate now 96000
+
+-- B3a cpal at the pre-set rate: cpal stream at 96000 Hz, F32, default-output device
+   BUILD FAILED: An error unknown to the coreaudio-rs API occurred, OSStatus: 560947818
+
+-- B3b cpal at the pre-set rate: cpal stream at 96000 Hz, F32, pinned device
+   device rate: before 96000 -> after build 96000 -> while playing 96000
+   physical format while playing: 96000 Hz, 2 ch, 32 bits, flags 0x9 (float)
+   callback frames in 1s: 96768 (expected ~96000)
+   hog pid while playing: <pid>
+   device rate after stream dropped: 96000
+
+-- B4 set nominal rate with coreaudio-rs, then open cpal at a different rate (does cpal override it?)
+   set_device_sample_rate(48000) -> Ok(()); rate now 48000
+
+-- B4a cpal at 44100: cpal stream at 44100 Hz, F32, default-output device
+   BUILD FAILED: An error unknown to the coreaudio-rs API occurred, OSStatus: 560947818
+
+-- B4b cpal at 44100: cpal stream at 44100 Hz, F32, pinned device
+   device rate: before 48000 -> after build 44100 -> while playing 44100
+   physical format while playing: 44100 Hz, 2 ch, 32 bits, flags 0x9 (float)
+   callback frames in 1s: 44544 (expected ~44100)
+   hog pid while playing: <pid>
+   device rate after stream dropped: 44100
+
+-- B5 hardware volume while hogged
+   VolumeScalar el 0 (main): value Ok(0.38951468), settable true; write 0.340 -> Ok(()), read back 0.340, restore -> Ok(())
+   VolumeScalar el 1: not present
+   VolumeScalar el 2: not present
+   VirtualMainVolume: value Ok(0.38951468), settable true; write 0.340 -> Ok(()), read back 0.340, restore -> Ok(())
+
+=== C. Release
+toggle_hog_mode -> Ok(-1); hog pid now -1
+set_device_sample_rate(48000) -> Ok(()); rate now 48000
+afplay after release: exit Ok(Some(0))
+physical format at end: 48000 Hz, 2 ch, 32 bits, flags 0x9 (float)
