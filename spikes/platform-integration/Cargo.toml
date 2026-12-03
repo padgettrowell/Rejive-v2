@@ -1,0 +1,33 @@
+# Throwaway: Platform-integration spike (https://github.com/padgettrowell/Rejive-v2/issues/15).
+# Not the start of the app. Never merged.
+[package]
+name = "rejive-platform-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Rune as committed to in "Commit to a UI toolkit": audio and media features off.
+rune = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "png", "svg", "native-file-dialog"] }
+souvlaki = { version = "0.9.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem"] }
+windows-registry = "0.6"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+
+[profile.release]
+strip = true

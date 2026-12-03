@@ -1,0 +1,33 @@
+# Throwaway: builds the Platform-integration spike (issue #15) for Windows.
+# Lives only on the spike/platform-integration branch, which is never merged.
+name: Platform-integration spike
+
+on:
+  push:
+    branches: [spike/platform-integration]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: spikes/platform-integration
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spikes/platform-integration
+
+      - name: Build
+        run: cargo build --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rejive-platform-spike-windows
+          path: spikes/platform-integration/target/release/rejive-platform-spike.exe
