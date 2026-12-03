@@ -426,8 +426,8 @@ static PLAYLISTS: &[(&str, usize)] = &[("Sunday morning", 14), ("Late night", 9)
 
 fn variant_a2(s: &State, cx: &mut Cx<State>, t: &Theme, accent: Color) -> El {
     let insets = cx.chrome_insets();
-    // Titlebar band: drag area only. Windows gets a Settings gear; macOS uses Rejive › Settings….
-    let mut band = row().key("titlebar").w_full().h(TITLEBAR_H).center_y().window_drag().pl(insets.leading + space::S3).pr(insets.trailing + space::S2).child(el().grow(1.0));
+    // Titlebar band: drag area with the panel toggles on its right. Windows also gets a Settings gear; macOS uses Rejive › Settings….
+    let mut band = row().key("titlebar").w_full().h(TITLEBAR_H).center_y().window_drag().pl(insets.leading + space::S3).pr(insets.trailing + space::S2).child(el().grow(1.0)).child(panel_toggles(s, t, accent));
     if cfg!(target_os = "windows") {
         band = band.child(ibtn("settings".into(), &GEAR, 14.0, t.text_secondary, "Settings", |_, _| {}));
     }
@@ -438,7 +438,6 @@ fn variant_a2(s: &State, cx: &mut Cx<State>, t: &Theme, accent: Color) -> El {
                 .child(text("Nothing playing").font(type_::TITLE).color(t.text_secondary)))
             .child(seek(t, accent, 0.0, 4.0))
             .child(row().w_full().center_y().child(modes(s, t, accent)).child(el().grow(1.0)).child(transport(s, t, accent, 14.0)).child(el().grow(1.0)).child(volume(t, accent, 50.0)))
-            .child(row().w_full().center_y().child(el().grow(1.0)).child(panel_toggles(s, t, accent)))
     } else {
         let e = &s.queue[s.current];
         col().w_full().px(space::S3).gap(space::S2)
@@ -451,7 +450,7 @@ fn variant_a2(s: &State, cx: &mut Cx<State>, t: &Theme, accent: Color) -> El {
             .child(seek(t, accent, 0.38, 4.0))
             .child(row().w_full().child(text("2:23").font(type_::LABEL).color(t.text_secondary)).child(el().grow(1.0)).child(text(mmss(secs(e))).font(type_::LABEL).color(t.text_secondary)))
             .child(row().w_full().center_y().child(modes(s, t, accent)).child(el().grow(1.0)).child(transport(s, t, accent, 14.0)).child(el().grow(1.0)).child(volume(t, accent, 50.0)))
-            .child(row().w_full().center_y().gap(space::S2).child(el().grow(1.0).min_w(0.0).child(signal_path(t))).child(panel_toggles(s, t, accent)))
+            .child(signal_path(t))
     };
 
     let mut root = col().w_full().h_full().fill(t.bg).child(band).child(player.pb(space::S2));
