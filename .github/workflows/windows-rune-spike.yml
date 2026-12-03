@@ -1,0 +1,42 @@
+# Throwaway: builds the Windows Rune spike (issue #12) and records the exe size.
+# Lives only on the spike/windows-rune branch, which is never merged.
+name: Windows Rune spike
+
+on:
+  push:
+    branches: [spike/windows-rune]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: spikes/windows-rune
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spikes/windows-rune
+
+      - name: Build (size profile, as Rejive would ship)
+        run: cargo build --profile size
+
+      - name: Record exe size
+        run: |
+          $exe = Get-Item target/size/rejive-rune-spike.exe
+          $mib = [math]::Round($exe.Length / 1MB, 2)
+          "Exe size: $($exe.Length) bytes ($mib MiB)" | Tee-Object -FilePath size.txt
+          "## Windows Rune spike`n`n**Exe size (size profile, Rune audio/media off):** $($exe.Length) bytes = **$mib MiB**" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rejive-rune-spike-windows
+          path: |
+            spikes/windows-rune/target/size/rejive-rune-spike.exe
+            spikes/windows-rune/size.txt
