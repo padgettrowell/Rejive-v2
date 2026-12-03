@@ -112,9 +112,8 @@ fn toggle_on_top(s: &mut State, _: &mut Tx) {
     });
 }
 
-fn side_panel(s: &State, dark: bool) -> El {
+fn side_panel(s: &State, dark: bool, accent: rune::Color) -> El {
     let t = tok::theme(dark);
-    let accent = t.accent;
     let zone = col().key("drop-zone").w_full().h(160.0).padding(space::S3).gap(space::S1).radius(radius::LG).center()
         .fill(if s.drop_over { accent.alpha(0.18) } else { t.card })
         .border(if s.drop_over { 2.0 } else { 1.0 }, if s.drop_over { accent } else { t.card_border })
@@ -151,7 +150,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let insets = cx.chrome_insets();
 
     let titlebar = row().key("titlebar").w_full().h(TITLEBAR_H).center_y().window_drag()
-        .padding_left(insets.leading + space::S3).padding_right(insets.trailing + space::S3)
+        .pl(insets.leading + space::S3).pr(insets.trailing + space::S3)
         .child(text("Rejive Rune spike: drag me, snap me, resize my edges").font(type_::LABEL).color(t.text));
 
     let table = Table::new(|s: &State| &s.table, |s: &mut State| &mut s.table, |s: &State| s.tracks.len(), |s: &State, i| Cow::Borrowed(s.tracks[i].id.as_str()))
@@ -179,7 +178,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     col().w_full().h_full().fill(k.c.page)
         .child(titlebar)
         .child(row().w_full().grow(1.0).min_h(0.0)
-            .child(side_panel(s, dark))
+            .child(side_panel(s, dark, cx.accent()))
             .child(col().grow(1.0).h_full().min_h(0.0).padding(space::S3).child(table)))
 }
 
