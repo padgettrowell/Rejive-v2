@@ -44,6 +44,10 @@ _Avoid_: Play queue, now playing list, playlist
 The Track in the Queue that is playing or paused.
 _Avoid_: Now playing, selected track
 
+**Player**:
+The always-visible part of the main window that shows the Current Track and holds the transport controls; the Queue and the Library are panels below it.
+_Avoid_: Now playing bar, header, mini player
+
 **Shuffle**:
 A one-off action that randomly reorders the Queue.
 _Avoid_: Random
