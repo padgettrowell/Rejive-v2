@@ -109,18 +109,17 @@ graph LR
 - **v1 formats:** MP3, FLAC, WAV, AIFF, M4A (AAC and ALAC), Ogg Vorbis. Opus comes later. No HE-AAC, no WMA. ([v1 feature scope per platform](https://github.com/padgettrowell/Rejive-v2/issues/7))
 - Gapless playback works for MP3, FLAC, Vorbis, WAV and AIFF in Symphonia. AAC and ALAC in M4A are not gapless in Symphonia 0.6 (Symphonia #544).
 
-> **Open:** whether v1 works around AAC/ALAC gapless (by reading the iTunes gapless timing tag and trimming the padding itself) or accepts a gap on M4A. Decided in [Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24).
+- M4A plays with a small gap between Tracks in v1. Rejive doesn't read the iTunes gapless tag (`iTunSMPB`) itself; it waits for Symphonia to support gapless M4A. ([Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24))
 
 ### 3.2 Normal mode (default)
 
 ([Playback quality policy](https://github.com/padgettrowell/Rejive-v2/issues/10))
 
 - Shares the output device with other apps.
-- Keeps the device at one rate and resamples each Track to it with rubato, so playback is gapless across Tracks of different rates.
+- Opens the stream at **the device's current rate** when playback starts (on macOS, whatever is set in Audio MIDI Setup; on Windows, the shared-mode mix format) and never changes it. Each Track is resampled to that rate with rubato, so playback is gapless across Tracks of different rates. ([Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24))
+- If the device's rate or the output device changes during playback, reopen the stream at the new rate, resume at the same position, and update the Signal path.
 - On macOS, open the cpal stream at that fixed rate on purpose. cpal changes the device's nominal rate to whatever rate the stream is opened at ([macOS audio spike](https://github.com/padgettrowell/Rejive-v2/issues/14)), so opening at each Track's rate would switch the device.
 - Volume is a software gain in Rejive.
-
-> **Open:** which rate Normal mode holds the device at (the device's current rate when playback starts, or a fixed choice such as 48 kHz). Decided in [Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24).
 
 ### 3.3 Bit-perfect mode
 
@@ -168,7 +167,7 @@ A line under the Player shows the Signal path for the Current Track. It replaces
 - Playing a Track whose Library folder is **Unreachable** shows a clear "can't reach" message instead of silently skipping.
 - Launch never starts playback (see [5.5](#55-restored-at-launch)).
 
-> **Open:** whether ReplayGain ships in v1 (if it does, it's off in Bit-perfect mode). Decided in [Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24).
+- No ReplayGain in v1. When it comes later, it's off in Bit-perfect mode and shown in the Signal path. ([Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24))
 
 ---
 
@@ -428,7 +427,7 @@ Known weak spots to keep an eye on: souvlaki doesn't report playback rate on mac
 
 > **Open:** Windows media keys and flyout behaviour, and how the flyout gets Rejive's name and icon for a portable exe (runtime AppUserModelID, a registry entry, or a Start-menu shortcut carrying the ID). Waiting on [Platform-integration spike](https://github.com/padgettrowell/Rejive-v2/issues/15), then decided in [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16).
 
-> **Open:** what the OS shuffle button does: switch Random on and off, run the one-off Shuffle, or nothing. Decided in [Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24).
+- The OS shuffle and repeat buttons aren't offered in v1: souvlaki has no shuffle or repeat events. If shuffle is added later, it switches **Random** on and off, not the one-off Shuffle. ([Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24))
 
 ### 7.2 Single instance
 
@@ -463,7 +462,9 @@ A second launch hands its paths to the running instance, which appends them to t
 | OS light/dark + accent | ✅ | ✅ | v1 feature scope |
 | Portable mode | — | ✅ | [Persistence](https://github.com/padgettrowell/Rejive-v2/issues/8) |
 | Formats: MP3, FLAC, WAV, AIFF, M4A, Ogg Vorbis | ✅ | ✅ | v1 feature scope |
-| ReplayGain | Open | Open | [Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24) |
+| ReplayGain | later | later | [Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24) |
+| Gapless M4A (AAC/ALAC) | gap until Symphonia supports it | gap until Symphonia supports it | Playback loose ends |
+| OS shuffle/repeat buttons | not offered | not offered | Playback loose ends |
 | Tray / menu-bar extra, context-menu enqueue, theme presets, Opus, waveform, visualisation | later | later | v1 feature scope |
 
 ---
@@ -583,7 +584,7 @@ Facts already established that the decision will build on ([Signing and distribu
 
 ## 13. Later and out of scope
 
-**Later (after v1):** Bit-perfect mode on Windows (v1.x); Folders view; tray icon or menu-bar extra; Explorer/Finder "Enqueue folder"; theme presets and custom themes; Opus; waveform seek bar and visualisation; Winamp-style separate Player, Queue and Library windows that dock and merge into tabs (about 2–4 weeks).
+**Later (after v1):** Bit-perfect mode on Windows (v1.x); ReplayGain; the OS shuffle button (mapped to Random); gapless M4A once Symphonia supports it; Folders view; tray icon or menu-bar extra; Explorer/Finder "Enqueue folder"; theme presets and custom themes; Opus; waveform seek bar and visualisation; Winamp-style separate Player, Queue and Library windows that dock and merge into tabs (about 2–4 weeks).
 
 **Out of scope:** Linux and mobile; streaming services; tag editing; crossfade; ASIO; sharing Playlists across machines; `.m3u8` import and export. The reasons are in the map's Out of scope section on the [Rejive v2 map](https://github.com/padgettrowell/Rejive-v2/issues/1).
 
@@ -596,10 +597,6 @@ Every `Open:` callout in this document, and where it's decided. The spec is comp
 | Item | Section | Decided in |
 |---|---|---|
 | Threading model and data flow | [2.2](#22-data-flow) | [Engine threading and data flow](https://github.com/padgettrowell/Rejive-v2/issues/23) |
-| AAC/ALAC gapless workaround | [3.1](#31-engine-and-formats) | [Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24) |
-| Normal mode's device rate | [3.2](#32-normal-mode-default) | Playback loose ends |
-| ReplayGain in v1 | [3.5](#35-transport-and-queue-behaviour) | Playback loose ends |
-| OS shuffle button | [7.1](#71-media-keys-and-now-playing) | Playback loose ends |
 | Windows media keys and flyout identity | [7.1](#71-media-keys-and-now-playing) | [Platform-integration spike](https://github.com/padgettrowell/Rejive-v2/issues/15), then [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16) |
 | Rune on Windows | [12](#12-risks-and-switch-triggers) | [Windows Rune spike](https://github.com/padgettrowell/Rejive-v2/issues/12) |
 | Packaging, signing, updates, macOS architectures | [11](#11-packaging-and-distribution) | [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16) |
