@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+symphonia = { version = "=0.6.1", features = ["all"] }
+lofty = "=0.25.5"
+# Audio and media features off: Rejive brings its own audio stack and media session.
+rune = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "png", "svg", "native-file-dialog"] }
+
+[profile.release]
+strip = true
+
+# The size Rejive ships at (spec §10.6).
+[profile.size]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = true
+
+# Rune and its patched crates move together, on one exact revision (spec §9.2).
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6" }
