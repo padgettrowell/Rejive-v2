@@ -1,6 +1,6 @@
 # Rejive v1 spec
 
-**Status: draft.** This is what to build for Rejive v1 on Windows and macOS. Terms in capitals (Track, Queue, Library folder, Bit-perfect mode…) are defined in [`GLOSSARY.md`](../GLOSSARY.md) and aren't redefined here.
+**Status: ready for sign-off.** This is what to build for Rejive v1 on Windows and macOS. Terms in capitals (Track, Queue, Library folder, Bit-perfect mode…) are defined in [`GLOSSARY.md`](../GLOSSARY.md) and aren't redefined here.
 
 How to read this document:
 
@@ -85,17 +85,79 @@ graph LR
   Audio -- "position, Track ended, Signal path, errors" --> Core
   Core -- "Now Playing details, play state" --> Media["rejive-media"]
   Media -- "OS media commands" --> Core
-  UI -- "Rescan, search" --> Library["rejive-library"]
-  Library -- "Tracks found, progress, Unreachable" --> Core
+  UI -- "browse, search, Rescan" --> Library["rejive-library"]
+  Library -- "results, Rescan progress, Unreachable" --> UI
   Core -- "every change" --> DB[("SQLite")]
+  Library -- "Rescan batches" --> DB
 ```
 
 - `rejive-core` is the one owner of Queue, Player and Playlist state. The UI, media session and engine all send commands to it and react to its state changes. None of them change state directly.
 - OS media commands go through the same command path as UI clicks, so both behave the same.
 - The engine reports position, end of Track, the Signal path and errors back to the core. The core decides what plays next (Random, skipping Missing Tracks).
+- Library browsing and search are read-only and don't go through the core. Anything that changes the Queue or a Playlist (enqueue, add to Playlist) does.
 - Every state change is saved as it happens (see [5.4](#54-writes)).
 
-> **Open:** the threading model: which threads exist (UI, engine, decoder, Rescan), how commands and state changes travel between them (channels, shared state), and how the engine runs ahead to keep playback gapless. Decided in [Engine threading and data flow](https://github.com/padgettrowell/Rejive-v2/issues/23).
+### 2.3 Threads
+
+([Engine threading and data flow](https://github.com/padgettrowell/Rejive-v2/issues/23))
+
+Plain `std::thread` with `crossbeam-channel`. No async runtime.
+
+| Thread | Owns / does |
+|---|---|
+| UI (Rune main loop) | Its own copy of the state, for drawing. Reads the play position directly. Sends commands to the core. |
+| Core | The `rejive-core` state machine (Queue, Player, Playlists). One inbound channel, so every event is handled in the order it arrived. |
+| Engine | Decodes, resamples and fills a ring of about 2 s (`rtrb`). Opens and primes the next Track. Reopens the output on device or rate changes. |
+| cpal callback (real time) | Pops from the ring, applies software volume in Normal mode, and counts frames played in an atomic. |
+| SQLite writer | Owns the write connection (WAL mode). Saves each change from the core and Rescan's batches. |
+| SQLite reader | Owns a read-only connection. Answers Library browse and search queries from the UI. |
+| Rescan | Walks the Library folders. Sends batches to the writer and tells the UI to re-query after each committed batch. |
+| Library I/O | Cover art and thumbnails. |
+| Media | Owns souvlaki's `MediaControls`. Keeps only the latest Now Playing update. |
+| IPC listener | Single instance: turns a second launch's paths into an Enqueue message. |
+
+**Core and UI**
+
+- `rejive-core` stays thread-free: a synchronous `handle(message)` that updates state and calls the interfaces it owns. The `rejive` binary creates the threads and channels; each adapter crate hides its worker thread behind its interface. Core tests drive `handle` directly.
+- State changes go out through a `StateSink` interface defined in `rejive-core`, one typed change per area (Player, Queue, Playlists, Signal path, errors). The binary implements it with Rune's `AppHandle::update_if`. The Queue travels as a shared `Arc` list with a version number, which feeds `virtual_rows_version`.
+- The UI reads the callback's frame counter in Rune's `poll` and asks to be woken again in about 100 ms (`Tx::wake_after`) while playing. It isn't woken while paused. The engine reports a coarse position to the core about once a second, for the 5-second save and Previous's 5-second rule.
+- The core never waits for a write. A failed write is reported back as an error.
+- Library browse and search go from the UI straight to the reader thread (search debounced with Rune's `Latest`), and results come back through `AppHandle`.
+
+**The cpal callback** never allocates, locks, logs, does I/O or sends on a channel. If the ring is empty it outputs silence and counts an underrun.
+
+**Gapless playback (Normal mode)**
+
+- The core tells the engine the next Track whenever the Current Track or the Queue changes. With Random on, the core picks the next Track at that point.
+- The engine opens and primes the next Track about 15 s before the current one ends, then carries straight on into the same ring.
+- The engine records the frame where each Track starts. When the callback's counter passes it, the engine tells the core the Track has changed, so the UI switches when the new Track is *heard*, not when it's decoded.
+- An edit that changes the next Track once that Track is already in the ring (the last ~2 s) is too late; the old next Track plays.
+
+**Seek and rate changes**
+
+- Seek, Next and Previous bump a generation number. The callback drops samples from an old generation (outputting silence), and the engine refills from the new position.
+- Bit-perfect mode, at a Track boundary with a different rate: the engine waits for the ring to drain, closes the stream, reopens at the new rate and carries on.
+- cpal's error callback and an OS device-change listener (a CoreAudio property listener on macOS, `IMMNotificationClient` on Windows) only post a message to the engine, which reopens the output (see [3.2](#32-normal-mode-default)).
+
+**Disk and network shares**
+
+- The UI, core and callback threads never touch the filesystem: no open, stat or read, including cover art.
+- The engine opens Tracks through a helper with a timeout of about **5 s**. On timeout it reports the Track's Library folder as **Unreachable** (the "can't reach" message) and stops rather than skipping onwards.
+- Cover-art reads and Rescan have no timeout. They just report late.
+
+**Media session:** `MediaControls` is created on the UI thread in `on_window` (Windows needs the window handle), then moved to the media thread. On Windows, souvlaki's `set_metadata` with a `file://` cover waits on the cover-art load with no timeout (souvlaki #39), so it must never run on the UI thread. OS button presses go straight to the core's channel.
+
+**Quit**
+
+1. A quit goes to the core as a message.
+2. The core saves the final position and stops the engine.
+3. The engine restores the device's original rate and releases hog mode if Bit-perfect mode held it.
+4. The writer finishes every queued write and closes the database.
+5. The process exits.
+
+Rescan is cancelled at its next file. The batches it has already saved are kept.
+
+**Panics:** `panic = "abort"` after logging. State is saved as it changes, so the app is never left running with a dead engine or writer.
 
 ---
 
@@ -423,11 +485,16 @@ Follow the OS light/dark setting, plus one user-chosen accent colour. Theme pres
 - **macOS (verified):** media keys reach Rejive once per press, focused or not. Control Center shows title, artist and cover art, and its buttons work. A `.app` bundle is needed for Control Center to show Rejive's name and icon (a bare binary shows its executable name). No entitlements are needed.
 - **Fallback:** if souvlaki falls short, write direct bindings behind `MediaSession`: `objc2-media-player` on macOS, the `windows` crate (SMTC) on Windows. See [9.3](#93-souvlaki-on-macos) for when.
 
-Known weak spots to keep an eye on: souvlaki doesn't report playback rate on macOS, so the Now Playing position may drift. On Windows, artwork loading is a blocking call with a reported hang (souvlaki #39).
+Known weak spots to keep an eye on: souvlaki doesn't report playback rate on macOS, so the Now Playing position may drift. On Windows, artwork loading is a blocking call with a reported hang (souvlaki #39), so the media session runs on its own thread (see [2.3](#23-threads)).
 
-> **Open:** Windows media keys and flyout behaviour, and how the flyout gets Rejive's name and icon for a portable exe (runtime AppUserModelID, a registry entry, or a Start-menu shortcut carrying the ID). Waiting on [Platform-integration spike](https://github.com/padgettrowell/Rejive-v2/issues/15), then decided in [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16).
+- **Windows (verified):** media keys reach Rejive once per press, focused or not. The media flyout shows title, artist and cover art, and its buttons work. ([Platform-integration spike](https://github.com/padgettrowell/Rejive-v2/issues/15))
+- **Windows flyout name and icon:** these come only from a Start-menu shortcut carrying Rejive's AppUserModelID. A runtime AppUserModelID alone, or with a registry name and icon, shows "Unknown app". Once the shortcut exists, launching the exe directly is enough. ([Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16))
+  - Rejive sets its AppUserModelID at launch.
+  - On a normal run, it creates the shortcut at launch, and repairs the shortcut's target if the exe has moved.
+  - In Portable mode it writes nothing outside its folder. Settings has an "Add to Start menu" switch, and until it's on the flyout shows "Unknown app".
+  - Settings can always remove the shortcut, because the zip has no uninstaller.
 
-- The OS shuffle and repeat buttons aren't offered in v1: souvlaki has no shuffle or repeat events. If shuffle is added later, it switches **Random** on and off, not the one-off Shuffle. ([Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24))
+- The OS shuffle and repeat buttons aren't offered in v1. souvlaki 0.9.3 emits shuffle on macOS only (`MediaControlEvent::SetShuffle`) and has no repeat event on either platform. Shuffle stays disabled on both, because no Control Center button is confirmed and Windows has no shuffle event. If enabled later (macOS only), it switches **Random** on and off, never the one-off Shuffle, and `set_shuffle` keeps the OS in step. ([Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24), [macOS Control Center shuffle button](https://github.com/padgettrowell/Rejive-v2/issues/25))
 
 ### 7.2 Single instance
 
@@ -437,7 +504,7 @@ A second launch hands its paths to the running instance, which appends them to t
 
 - Command-line paths (files and folders) are appended to the Queue.
 - **macOS:** also Open With and drops onto the Dock icon.
-- The Explorer/Finder "Enqueue folder" context-menu entry comes later. It's tied to packaging, because registering one doesn't fit with being portable.
+- The Explorer/Finder "Enqueue folder" context-menu entry comes later. On Windows it starts as an opt-in per-user (HKCU) registration, so it needs no installer. It appears under "Show more options" on Windows 11; the Windows 11 top-level menu would need package identity. ([Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16))
 
 ---
 
@@ -453,7 +520,7 @@ A second launch hands its paths to the running instance, which appends them to t
 | Normal mode (gapless, resampled) | ✅ | ✅ | [Playback quality policy](https://github.com/padgettrowell/Rejive-v2/issues/10) |
 | Bit-perfect mode | ✅ | v1.x | Playback quality policy |
 | Signal path line | ✅ | ✅ | Playback quality policy |
-| Media keys and Now Playing | ✅ verified | ✅ (Open: flyout identity) | [OS media integration](https://github.com/padgettrowell/Rejive-v2/issues/5) |
+| Media keys and Now Playing | ✅ verified | ✅ verified; flyout name via Start-menu shortcut | [OS media integration](https://github.com/padgettrowell/Rejive-v2/issues/5) |
 | Window chrome | native traffic lights, transparent titlebar | custom titlebar, Aero Snap, edge resize | v1 feature scope |
 | Closing the window | hides; playback continues | quits | v1 feature scope |
 | Drag-drop and command-line paths into the Queue | ✅ | ✅ | v1 feature scope |
@@ -464,7 +531,9 @@ A second launch hands its paths to the running instance, which appends them to t
 | Formats: MP3, FLAC, WAV, AIFF, M4A, Ogg Vorbis | ✅ | ✅ | v1 feature scope |
 | ReplayGain | later | later | [Playback loose ends](https://github.com/padgettrowell/Rejive-v2/issues/24) |
 | Gapless M4A (AAC/ALAC) | gap until Symphonia supports it | gap until Symphonia supports it | Playback loose ends |
-| OS shuffle/repeat buttons | not offered | not offered | Playback loose ends |
+| OS shuffle/repeat buttons | not offered | not offered | Playback loose ends, [macOS Control Center shuffle button](https://github.com/padgettrowell/Rejive-v2/issues/25) |
+| Package | arm64 `.app` in a `.dmg`, signed and notarised | portable zip, unsigned | [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16) |
+| Update check | none | none | Packaging and distribution |
 | Tray / menu-bar extra, context-menu enqueue, theme presets, Opus, waveform, visualisation | later | later | v1 feature scope |
 
 ---
@@ -557,13 +626,31 @@ Measured release size with Rune's audio and media features off and the size prof
 
 ## 11. Packaging and distribution
 
-> **Open:** the whole of this section. Decided in [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16), which waits on [Platform-integration spike](https://github.com/padgettrowell/Rejive-v2/issues/15). It covers: the Windows package (portable zip, installer, or both) and how it's signed; the macOS package; the Windows media flyout identity; Intel or universal macOS builds; where release builds come from; and how users get updates.
+([Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16), facts from [Signing and distribution research](https://github.com/padgettrowell/Rejive-v2/issues/13))
 
-Facts already established that the decision will build on ([Signing and distribution research](https://github.com/padgettrowell/Rejive-v2/issues/13)):
+v1 is distributed through public GitHub Releases. No app stores.
 
-- **macOS:** Apple Developer ID costs USD 99/year. A `.app` in a `.dmg` or zip, signed, notarised and stapled, works offline. A bare binary can be notarised but not stapled. `rcodesign` signs, notarises and staples from CI. An unsigned app needs System Settings › Privacy & Security › "Open Anyway". The `.app` bundle also gives Now Playing Rejive's name and icon.
-- **Windows:** Azure Artifact Signing is closed to individuals outside the US and Canada (an Australian organisation may qualify). An individual can use a CA certificate such as Certum's €49 open-source certificate. A signed exe still shows a SmartScreen warning at first, with the publisher's name, and builds reputation across releases. An unsigned exe starts at zero reputation every release, and Smart App Control may block it.
-- **Windows media flyout:** the documented way to give an unpackaged exe a name and icon is a runtime AppUserModelID plus a shortcut carrying it. A portable exe could create that shortcut itself, but it would write to `%APPDATA%`, outside `Rejive-data`.
+### 11.1 Windows
+
+- A portable zip containing `Rejive.exe` only. It ships without a `Rejive-data` folder; creating one is how a user turns on Portable mode.
+- **Unsigned in v1.** The README and release notes explain SmartScreen's "Windows protected your PC" warning ("More info › Run anyway"), and that Smart App Control on Windows 11 may block the exe.
+- The media flyout's name and icon come from the Start-menu shortcut described in [7.1](#71-media-keys-and-now-playing).
+
+### 11.2 macOS
+
+- arm64 only. `Rejive.app` in a `.dmg`.
+- Signed with a Developer ID Application certificate (the existing paid Apple Developer Program membership), then notarised and stapled by `rcodesign` in CI. The App Store Connect API key is a GitHub Actions secret. A stapled `.dmg` works offline, and the bundle gives Now Playing Rejive's name and icon.
+
+### 11.3 Releases
+
+- Versions are SemVer. Pushing a `vX.Y.Z` tag on `main` starts a GitHub Actions workflow, which:
+  - builds the Windows x64 zip and the macOS arm64 `.dmg`
+  - signs, notarises and staples the macOS build
+  - attaches `SHA256SUMS`
+  - opens a **draft** Release, which is published by hand.
+- Nothing is built locally. Pre-releases are tagged `-beta.N`.
+- The repo is licensed MIT/Apache-2.0 (dual). Rune is MIT.
+- **Updates:** none in v1. No update check and no self-update; users watch GitHub.
 
 ---
 
@@ -572,10 +659,11 @@ Facts already established that the decision will build on ([Signing and distribu
 | Risk | Watch for | Response | Source |
 |---|---|---|---|
 | Rune is pre-release, run by one company | A bug blocking a v1 feature on either platform stays unfixed about 4 weeks after we report it; or Rune goes quiet or changes its licence | Switch the `rejive` crate to egui. Nothing else changes. | [ADR 0001](adr/0001-rune-ui-toolkit.md), [Commit to a UI toolkit](https://github.com/padgettrowell/Rejive-v2/issues/11) |
-| Rune on Windows (flicker bug Rune #3300, less testing) | A failing check in [Windows Rune spike](https://github.com/padgettrowell/Rejive-v2/issues/12) | Counts as the first switch trigger above. [Main window shape](https://github.com/padgettrowell/Rejive-v2/issues/9) and Commit to a UI toolkit are revisited. | Commit to a UI toolkit |
+| Rune on Windows (less testing) | The [Windows Rune spike](https://github.com/padgettrowell/Rejive-v2/issues/12) passed. The one known gap: dragging to the side edges or corners doesn't snap; report it upstream. Memory was about 92 MB idle, 108 MB with a 10k-row table. | A new Windows bug that blocks a v1 feature counts as the first switch trigger above. | Windows Rune spike |
 | cpal 0.18.2 misbehaves on real DACs | The Ragnarok 2 test hits the continuous-rate or F32-only bug | Pin cpal master at an exact `rev` with a reason comment | [Dependency pinning](https://github.com/padgettrowell/Rejive-v2/issues/17) |
 | souvlaki's macOS `block` warning | The pinned toolchain makes it an error, or Now Playing position drift is a real problem | Write the `objc2-media-player` backend | Dependency pinning |
-| souvlaki on Windows | Windows results of Platform-integration spike fail, or the artwork hang appears | Write the `windows` crate (SMTC) backend | [OS media integration](https://github.com/padgettrowell/Rejive-v2/issues/5) |
+| souvlaki on Windows | The artwork hang (souvlaki #39) shows up in practice. The media thread keeps it off the UI, but the flyout stops updating. | Write the `windows` crate (SMTC) backend | [OS media integration](https://github.com/padgettrowell/Rejive-v2/issues/5), [Platform-integration spike](https://github.com/padgettrowell/Rejive-v2/issues/15) |
+| Unsigned Windows exe | Users actually hit Smart App Control blocks | Revisit signing with Certum's €49 open-source certificate | [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16) |
 | Windows Bit-perfect mode slips | cpal 0.19 doesn't arrive | Write the `wasapi` exclusive-mode output stage (about 1–2 weeks) | [Playback quality policy](https://github.com/padgettrowell/Rejive-v2/issues/10) |
 | Hog mode fails on some device | Hog mode can't be taken alongside cpal | Fall back to rate-matching without exclusive access | Playback quality policy |
 | Binary size | Grows well beyond about 20 MiB | Accepted as a preference, not a constraint; revisit only with the toolkit | Commit to a UI toolkit |
@@ -584,9 +672,9 @@ Facts already established that the decision will build on ([Signing and distribu
 
 ## 13. Later and out of scope
 
-**Later (after v1):** Bit-perfect mode on Windows (v1.x); ReplayGain; the OS shuffle button (mapped to Random); gapless M4A once Symphonia supports it; Folders view; tray icon or menu-bar extra; Explorer/Finder "Enqueue folder"; theme presets and custom themes; Opus; waveform seek bar and visualisation; Winamp-style separate Player, Queue and Library windows that dock and merge into tabs (about 2–4 weeks).
+**Later (after v1):** Bit-perfect mode on Windows (v1.x); ReplayGain; the OS shuffle button (macOS, mapped to Random); winget and Homebrew listings; an installer or MSIX (needed for the Windows 11 top-level context menu); gapless M4A once Symphonia supports it; Folders view; tray icon or menu-bar extra; Explorer/Finder "Enqueue folder"; theme presets and custom themes; Opus; waveform seek bar and visualisation; Winamp-style separate Player, Queue and Library windows that dock and merge into tabs (about 2–4 weeks).
 
-**Out of scope:** Linux and mobile; streaming services; tag editing; crossfade; ASIO; sharing Playlists across machines; `.m3u8` import and export. The reasons are in the map's Out of scope section on the [Rejive v2 map](https://github.com/padgettrowell/Rejive-v2/issues/1).
+**Out of scope:** Linux and mobile; streaming services; tag editing; crossfade; ASIO; sharing Playlists across machines; `.m3u8` import and export; app stores; update checks and self-update; Intel and universal Mac builds. The reasons are in the map's Out of scope section on the [Rejive v2 map](https://github.com/padgettrowell/Rejive-v2/issues/1).
 
 ---
 
@@ -594,9 +682,4 @@ Facts already established that the decision will build on ([Signing and distribu
 
 Every `Open:` callout in this document, and where it's decided. The spec is complete when this list is empty. ([Writing the spec itself](https://github.com/padgettrowell/Rejive-v2/issues/20))
 
-| Item | Section | Decided in |
-|---|---|---|
-| Threading model and data flow | [2.2](#22-data-flow) | [Engine threading and data flow](https://github.com/padgettrowell/Rejive-v2/issues/23) |
-| Windows media keys and flyout identity | [7.1](#71-media-keys-and-now-playing) | [Platform-integration spike](https://github.com/padgettrowell/Rejive-v2/issues/15), then [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16) |
-| Rune on Windows | [12](#12-risks-and-switch-triggers) | [Windows Rune spike](https://github.com/padgettrowell/Rejive-v2/issues/12) |
-| Packaging, signing, updates, macOS architectures | [11](#11-packaging-and-distribution) | [Packaging and distribution](https://github.com/padgettrowell/Rejive-v2/issues/16) |
+None. Every `Open:` callout has been replaced by its decision ([Close the spec's Open callouts](https://github.com/padgettrowell/Rejive-v2/issues/22)).
