@@ -1,0 +1,12 @@
+[package]
+name = "rejive-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+
+[dev-dependencies]
+cargo_metadata = "0.23"

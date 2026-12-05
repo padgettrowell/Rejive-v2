@@ -1,0 +1,179 @@
+# The test audio Rejive's tests rely on (spec §10.2). Written by hand: this is
+# what `testdata/generate.py` was asked to produce, and the tests check the
+# committed files against it. Change this first, then regenerate.
+#
+# Signals (all 0.5 s long):
+#
+# - "ramp" (lossless only): a known integer pattern, so decoding can be checked
+#   sample by sample. For bit depth b, channel c and frame n:
+#
+#       sample = wrap_b(n * step + c * 2^(b-2))
+#
+#   where step is 37 for 16-bit and 9473 for 24-bit (odd, so the low bits all
+#   change), and wrap_b wraps into the signed b-bit range
+#   [-2^(b-1), 2^(b-1) - 1].
+#
+# - "sine" (lossy): a 1 kHz sine at -6 dBFS. Only its metadata is checked.
+#
+# Tags: "full" means the [tags] block below, plus the file's own `title` and
+# `track`. "none" means the file carries no tags at all, so the Library's
+# filename and folder fallback (spec §4.2) applies.
+
+[tags]
+artist = "Rejive Test Artist"
+album_artist = "Rejive Test Album Artist"
+album = "Rejive Fixtures"
+genre = "Test"
+year = 2026
+disc = 1
+
+[[file]]
+path = "ramp-16-44100-stereo.flac"
+format = "flac"
+signal = "ramp"
+sample_rate = 44100
+bit_depth = 16
+channels = 2
+tags = "full"
+title = "Ramp 16/44.1 FLAC"
+track = 1
+art = true
+
+[[file]]
+path = "ramp-24-96000-stereo.flac"
+format = "flac"
+signal = "ramp"
+sample_rate = 96000
+bit_depth = 24
+channels = 2
+tags = "full"
+title = "Ramp 24/96 FLAC"
+track = 2
+art = true
+
+[[file]]
+path = "ramp-16-48000-mono.flac"
+format = "flac"
+signal = "ramp"
+sample_rate = 48000
+bit_depth = 16
+channels = 1
+tags = "full"
+title = "Ramp 16/48 mono FLAC"
+track = 3
+art = false
+
+[[file]]
+path = "ramp-16-44100-stereo.wav"
+format = "wav"
+signal = "ramp"
+sample_rate = 44100
+bit_depth = 16
+channels = 2
+tags = "full"
+title = "Ramp 16/44.1 WAV"
+track = 4
+art = false
+
+[[file]]
+path = "ramp-24-48000-stereo.wav"
+format = "wav"
+signal = "ramp"
+sample_rate = 48000
+bit_depth = 24
+channels = 2
+tags = "full"
+title = "Ramp 24/48 WAV"
+track = 5
+art = false
+
+[[file]]
+path = "ramp-16-44100-stereo.aiff"
+format = "aiff"
+signal = "ramp"
+sample_rate = 44100
+bit_depth = 16
+channels = 2
+tags = "full"
+title = "Ramp 16/44.1 AIFF"
+track = 6
+art = false
+
+[[file]]
+path = "ramp-24-96000-stereo.aiff"
+format = "aiff"
+signal = "ramp"
+sample_rate = 96000
+bit_depth = 24
+channels = 2
+tags = "full"
+title = "Ramp 24/96 AIFF"
+track = 7
+art = false
+
+[[file]]
+path = "ramp-16-44100-stereo-alac.m4a"
+format = "alac"
+signal = "ramp"
+sample_rate = 44100
+bit_depth = 16
+channels = 2
+tags = "full"
+title = "Ramp 16/44.1 ALAC"
+track = 8
+art = true
+
+[[file]]
+path = "ramp-24-96000-stereo-alac.m4a"
+format = "alac"
+signal = "ramp"
+sample_rate = 96000
+bit_depth = 24
+channels = 2
+tags = "full"
+title = "Ramp 24/96 ALAC"
+track = 9
+art = true
+
+[[file]]
+path = "sine-44100-stereo.mp3"
+format = "mp3"
+signal = "sine"
+sample_rate = 44100
+channels = 2
+tags = "full"
+title = "Sine MP3"
+track = 10
+art = true
+
+[[file]]
+path = "sine-44100-stereo-aac.m4a"
+format = "aac"
+signal = "sine"
+sample_rate = 44100
+channels = 2
+tags = "full"
+title = "Sine AAC"
+track = 11
+art = true
+
+[[file]]
+path = "sine-48000-stereo.ogg"
+format = "vorbis"
+signal = "sine"
+sample_rate = 48000
+channels = 2
+tags = "full"
+title = "Sine Vorbis"
+track = 12
+art = false
+
+[[file]]
+path = "untagged/Fallback Artist/Fallback Album/Untagged Track.flac"
+format = "flac"
+signal = "ramp"
+sample_rate = 44100
+bit_depth = 16
+channels = 2
+tags = "none"
+art = false

@@ -1,0 +1,5 @@
+# One pinned stable Rust for everyone and CI. Raise deliberately, about every
+# quarter or when a dependency needs it (spec §9.4).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
