@@ -1,17 +1,13 @@
 //! The Normal mode output: the system default device through cpal, at the
 //! device's current rate, which Rejive never changes (spec §3.2).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::AudioOutput;
+use crate::{AudioOutput, OutputSource};
 
 pub struct DeviceOutput {
     device: cpal::Device,
     config: cpal::StreamConfig,
-    paused: Arc<AtomicBool>,
     stream: Option<cpal::Stream>,
 }
 
@@ -28,7 +24,6 @@ impl DeviceOutput {
         Ok(DeviceOutput {
             device,
             config,
-            paused: Arc::new(AtomicBool::new(false)),
             stream: None,
         })
     }
@@ -43,23 +38,10 @@ impl AudioOutput for DeviceOutput {
         self.config.channels
     }
 
-    fn start(&mut self, mut source: rtrb::Consumer<f32>) -> Result<(), String> {
-        let paused = Arc::clone(&self.paused);
-        // The real-time callback: it only pops from the ring. No allocation,
-        // locks, logging or I/O. Silence while paused or when the ring is empty.
+    fn start(&mut self, mut source: OutputSource) -> Result<(), String> {
+        // The real-time callback: everything it does is in `OutputSource::fill`.
         let callback = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-            let mut filled = 0;
-            if !paused.load(Ordering::Relaxed) {
-                let n = source.slots().min(out.len());
-                if let Ok(chunk) = source.read_chunk(n) {
-                    let (a, b) = chunk.as_slices();
-                    out[..a.len()].copy_from_slice(a);
-                    out[a.len()..a.len() + b.len()].copy_from_slice(b);
-                    filled = n;
-                    chunk.commit_all();
-                }
-            }
-            out[filled..].fill(0.0);
+            source.fill(out);
         };
         let stream = self
             .device
@@ -75,13 +57,5 @@ impl AudioOutput for DeviceOutput {
             .map_err(|e| format!("starting the output: {e}"))?;
         self.stream = Some(stream);
         Ok(())
-    }
-
-    fn pause(&mut self) {
-        self.paused.store(true, Ordering::Relaxed);
-    }
-
-    fn resume(&mut self) {
-        self.paused.store(false, Ordering::Relaxed);
     }
 }

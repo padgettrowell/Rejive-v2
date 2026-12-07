@@ -6,19 +6,33 @@
 //! creates threads; the `rejive` binary runs it on the core thread (spec §2.3).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Identifies one entry in the Queue. The same file can be queued twice, so the
+/// core and the engine name entries, not paths. Ids start at 1, in enqueue order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EntryId(pub u64);
 
 /// A Track lined up in the Queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueEntry {
+    pub id: EntryId,
     pub path: PathBuf,
     pub title: String,
+    /// The file has gone: the entry stays in the Queue but is skipped.
+    pub missing: bool,
 }
 
 impl QueueEntry {
     /// An entry for a file whose tags haven't been read: titled by its file name.
-    pub fn from_path(path: PathBuf) -> Self {
+    pub fn from_path(id: EntryId, path: PathBuf) -> Self {
         let title = title_from_path(&path);
-        QueueEntry { path, title }
+        QueueEntry {
+            id,
+            path,
+            title,
+            missing: false,
+        }
     }
 }
 
@@ -36,14 +50,17 @@ pub enum PlayState {
 }
 
 /// What the UI and media session show about the Player.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlayerState {
     pub current: Option<QueueEntry>,
     pub play_state: PlayState,
+    /// The volume slider's setting, 0.0 to 1.0.
+    pub volume: f32,
+    pub random: bool,
 }
 
 /// Everything that can happen to the core, in the order it arrived.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     /// Append these files to the Queue.
     Enqueue(Vec<PathBuf>),
@@ -51,21 +68,54 @@ pub enum Message {
     Play,
     /// Pause the Current Track where it is.
     Pause,
-    /// From the engine: the Current Track has played to its end.
+    /// Go to the next Track; after the last one, stop back at the first.
+    Next,
+    /// Restart the Current Track if more than 5 seconds have played, else go
+    /// back to the previous Track.
+    Previous,
+    /// Move to this point in the Current Track.
+    Seek(Duration),
+    /// Set the volume slider, 0.0 to 1.0.
+    SetVolume(f32),
+    /// Turn Random on or off.
+    SetRandom(bool),
+    /// From the engine: this entry is now audible, following the last one
+    /// without a gap.
+    TrackStarted(EntryId),
+    /// From the engine: playback reached the end with nothing to follow.
     TrackEnded,
+    /// From the engine, about once a second of audio played: the position in
+    /// the Track being heard.
+    Position(Duration),
+    /// From the engine: this entry's file has gone, so it's Missing.
+    TrackMissing(EntryId),
     /// From the engine: the Current Track couldn't be played.
     PlaybackError(String),
 }
 
 /// A command for the player engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PlayerCommand {
-    /// Start playing this file from the beginning.
-    Play(PathBuf),
+    /// Start playing this entry from the beginning, replacing whatever plays.
+    Play { entry: EntryId, path: PathBuf },
+    /// The Track to follow the one being decoded, gaplessly; `None` for nothing.
+    SetNext(Option<NextTrack>),
     /// Pause output, keeping the position.
     Pause,
     /// Carry on from where Pause left off.
     Resume,
+    /// Move to this point in the Track being heard.
+    Seek(Duration),
+    /// The volume slider's setting, 0.0 to 1.0. The engine maps it onto a
+    /// perceptual (cubic) curve.
+    SetVolume(f32),
+}
+
+/// A Track for the engine to play next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextTrack {
+    pub entry: EntryId,
+    pub path: PathBuf,
 }
 
 /// The player engine, as the core sees it.
@@ -78,25 +128,74 @@ pub trait StateSink {
     fn player_changed(&mut self, state: &PlayerState);
 }
 
+/// Previous restarts the Current Track once more than this has played.
+const PREVIOUS_RESTARTS_AFTER: Duration = Duration::from_secs(5);
+
 pub struct Core<P, S> {
     player: P,
     sink: S,
     queue: Vec<QueueEntry>,
+    next_id: u64,
     current: Option<usize>,
     play_state: PlayState,
     /// Whether the engine has the Current Track open, so Play resumes it.
     engine_has_track: bool,
+    /// How far into the Current Track playback is, to the engine's last report.
+    position: Duration,
+    /// The entry the engine was last told follows, if it still holds it.
+    lined_up: Option<Option<EntryId>>,
+    volume: f32,
+    /// Present while Random is on.
+    random: Option<RandomOrder>,
+    rng: Rng,
+    /// The state last published, so an unchanged one isn't sent again.
+    published: Option<PlayerState>,
+}
+
+/// Random's state: the pick to follow the Current Track, and the Tracks
+/// played before it, for Previous to go back through.
+#[derive(Default)]
+struct RandomOrder {
+    pick: Option<EntryId>,
+    history: Vec<EntryId>,
+}
+
+/// A small seeded random number generator (SplitMix64), so Random is
+/// repeatable in tests and the core needs no dependencies.
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A number in `0..n`, for `n > 0`.
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
 }
 
 impl<P: Player, S: StateSink> Core<P, S> {
-    pub fn new(player: P, sink: S) -> Self {
+    /// `seed` drives Random: the same seed gives the same picks.
+    pub fn new(player: P, sink: S, seed: u64) -> Self {
         Core {
             player,
             sink,
             queue: Vec::new(),
+            next_id: 1,
             current: None,
             play_state: PlayState::Stopped,
             engine_has_track: false,
+            position: Duration::ZERO,
+            lined_up: None,
+            volume: 1.0,
+            random: None,
+            rng: Rng(seed),
+            published: None,
         }
     }
 
@@ -104,26 +203,86 @@ impl<P: Player, S: StateSink> Core<P, S> {
         match message {
             Message::Enqueue(paths) => {
                 let was_empty = self.queue.is_empty();
-                self.queue
-                    .extend(paths.into_iter().map(QueueEntry::from_path));
+                for path in paths {
+                    let id = EntryId(self.next_id);
+                    self.next_id += 1;
+                    self.queue.push(QueueEntry::from_path(id, path));
+                }
                 if was_empty && !self.queue.is_empty() {
                     self.current = Some(0);
                     self.play_state = PlayState::Paused;
                 }
+                if self.engine_has_track {
+                    self.send_next();
+                }
             }
             Message::Play => {
-                if let Some(i) = self.current {
+                if self.current.is_some() {
                     if self.engine_has_track {
                         self.player.send(PlayerCommand::Resume);
                     } else {
-                        self.player
-                            .send(PlayerCommand::Play(self.queue[i].path.clone()));
-                        self.engine_has_track = true;
+                        self.start_current();
                     }
                     self.play_state = PlayState::Playing;
                 }
             }
-            Message::TrackEnded | Message::PlaybackError(_) => {
+            Message::TrackStarted(entry) => {
+                if let Some(i) = self.index_of(entry) {
+                    self.move_current(i, true);
+                    // The engine has moved on to it, so holds no next Track.
+                    self.lined_up = None;
+                    self.send_next();
+                }
+            }
+            Message::Position(position) => self.position = position,
+            Message::TrackMissing(entry) => self.mark_missing(entry),
+            Message::Previous => {
+                let Some(i) = self.current else {
+                    return self.publish();
+                };
+                let previous = match self.random.as_mut() {
+                    // Random goes back through the Tracks it played.
+                    Some(random) => random.history.last().copied(),
+                    None => (0..i)
+                        .rev()
+                        .find(|&j| !self.queue[j].missing)
+                        .map(|j| self.queue[j].id),
+                };
+                let previous = previous.and_then(|id| self.index_of(id));
+                match previous {
+                    Some(j) if self.position <= PREVIOUS_RESTARTS_AFTER => {
+                        if let Some(random) = self.random.as_mut() {
+                            random.history.pop();
+                        }
+                        self.change_track(j, false);
+                    }
+                    _ => self.seek(Duration::ZERO),
+                }
+            }
+            Message::Seek(to) => self.seek(to),
+            Message::SetRandom(on) => {
+                if on != self.random.is_some() {
+                    self.random = on.then(RandomOrder::default);
+                    if self.engine_has_track {
+                        self.send_next();
+                    }
+                }
+            }
+            Message::SetVolume(volume) => {
+                self.volume = volume.clamp(0.0, 1.0);
+                self.player.send(PlayerCommand::SetVolume(self.volume));
+            }
+            Message::TrackEnded => {
+                // The engine has already stopped.
+                self.engine_has_track = false;
+                self.stop_at_the_top();
+            }
+            Message::Next => match self.current.map(|i| self.following(i)) {
+                Some(Some(j)) => self.go_to(j),
+                Some(None) => self.stop_at_the_top(),
+                None => {}
+            },
+            Message::PlaybackError(_) => {
                 self.engine_has_track = false;
                 self.play_state = PlayState::Stopped;
             }
@@ -141,15 +300,161 @@ impl<P: Player, S: StateSink> Core<P, S> {
         &self.player
     }
 
+    pub fn player_mut(&mut self) -> &mut P {
+        &mut self.player
+    }
+
+    /// The Queue, in order.
+    pub fn queue(&self) -> &[QueueEntry] {
+        &self.queue
+    }
+
     pub fn sink(&self) -> &S {
         &self.sink
+    }
+
+    /// Make this the Current Track, playing it if the player was playing.
+    fn go_to(&mut self, index: usize) {
+        self.change_track(index, true);
+    }
+
+    /// As [`Self::go_to`]; `remember` is as for [`Self::move_current`].
+    fn change_track(&mut self, index: usize, remember: bool) {
+        self.move_current(index, remember);
+        if self.play_state == PlayState::Playing {
+            self.start_current();
+        } else {
+            self.engine_has_track = false;
+        }
+    }
+
+    /// Change the Current Track. Random remembers the one left behind, unless
+    /// this is Previous going back through that history.
+    fn move_current(&mut self, index: usize, remember: bool) {
+        let left = self.current.map(|i| self.queue[i].id);
+        self.current = Some(index);
+        self.position = Duration::ZERO;
+        if let Some(random) = self.random.as_mut() {
+            random.pick = None;
+            if remember && let Some(left) = left.filter(|&id| id != self.queue[index].id) {
+                random.history.push(left);
+            }
+        }
+    }
+
+    /// Start the Current Track from the top.
+    fn start_current(&mut self) {
+        let Some(i) = self.current else {
+            return;
+        };
+        let entry = &self.queue[i];
+        self.player.send(PlayerCommand::Play {
+            entry: entry.id,
+            path: entry.path.clone(),
+        });
+        self.engine_has_track = true;
+        self.position = Duration::ZERO;
+        // Play clears the engine's next Track.
+        self.lined_up = None;
+        self.send_next();
+    }
+
+    fn seek(&mut self, to: Duration) {
+        if self.engine_has_track {
+            self.player.send(PlayerCommand::Seek(to));
+        }
+        self.position = to;
+    }
+
+    /// The end of the Queue: stop, back at the first Track.
+    fn stop_at_the_top(&mut self) {
+        if self.play_state == PlayState::Playing && self.engine_has_track {
+            self.player.send(PlayerCommand::Pause);
+        }
+        self.engine_has_track = false;
+        self.play_state = PlayState::Stopped;
+        let first = self.queue.iter().position(|e| !e.missing);
+        self.current = first.or((!self.queue.is_empty()).then_some(0));
+    }
+
+    /// The Track to play after the one at `index`, passing over Missing ones.
+    /// With Random on, it's a random pick, made once and kept until it's played.
+    fn following(&mut self, index: usize) -> Option<usize> {
+        if self.random.is_none() {
+            return (index + 1..self.queue.len()).find(|&j| !self.queue[j].missing);
+        }
+        let kept = self.random.as_ref().and_then(|r| r.pick);
+        if let Some(j) = kept.and_then(|id| self.index_of(id))
+            && !self.queue[j].missing
+            && j != index
+        {
+            return Some(j);
+        }
+        // Any other playable Track; the Current one only if it's all there is.
+        let others: Vec<usize> = (0..self.queue.len())
+            .filter(|&j| j != index && !self.queue[j].missing)
+            .collect();
+        let pick = if others.is_empty() {
+            (!self.queue[index].missing).then_some(index)
+        } else {
+            Some(others[self.rng.below(others.len())])
+        };
+        if let Some(r) = self.random.as_mut() {
+            r.pick = pick.map(|j| self.queue[j].id);
+        }
+        pick
+    }
+
+    /// The engine found this entry's file gone: mark it, and move past it.
+    fn mark_missing(&mut self, entry: EntryId) {
+        let Some(i) = self.index_of(entry) else {
+            return;
+        };
+        self.queue[i].missing = true;
+        if self.current != Some(i) {
+            // It was lined up to follow: line up the one after instead.
+            self.lined_up = None;
+            self.send_next();
+            return;
+        }
+        self.engine_has_track = false;
+        match self.following(i) {
+            Some(j) => self.go_to(j),
+            None => self.stop_at_the_top(),
+        }
+    }
+
+    fn index_of(&self, entry: EntryId) -> Option<usize> {
+        self.queue.iter().position(|e| e.id == entry)
+    }
+
+    /// Tell the engine which Track follows the Current Track, if that's changed.
+    fn send_next(&mut self) {
+        let next = self
+            .current
+            .and_then(|i| self.following(i))
+            .map(|j| &self.queue[j])
+            .map(|e| NextTrack {
+                entry: e.id,
+                path: e.path.clone(),
+            });
+        let entry = next.as_ref().map(|n| n.entry);
+        if self.lined_up != Some(entry) {
+            self.lined_up = Some(entry);
+            self.player.send(PlayerCommand::SetNext(next));
+        }
     }
 
     fn publish(&mut self) {
         let state = PlayerState {
             current: self.current.map(|i| self.queue[i].clone()),
             play_state: self.play_state,
+            volume: self.volume,
+            random: self.random.is_some(),
         };
-        self.sink.player_changed(&state);
+        if self.published.as_ref() != Some(&state) {
+            self.sink.player_changed(&state);
+            self.published = Some(state);
+        }
     }
 }
