@@ -5,45 +5,52 @@
 //! samples into a lock-free ring that the [`AudioOutput`] pulls from.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use rejive_core::{Message, Player, PlayerCommand};
+use rejive_core::{EntryId, Message, NextTrack, Player, PlayerCommand};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::units::{Time, TimeBase, Timestamp};
 
 mod device;
+mod output;
 mod resample;
 
 pub use device::DeviceOutput;
+pub use output::{OutputSource, PlayClock};
 #[cfg(feature = "test-support")]
 pub mod testing;
 
+use output::Shared;
 use resample::StreamResampler;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Where the engine's samples go: in Normal mode, the shared output device.
 ///
-/// The output pulls interleaved `f32` samples from the ring it's given in
-/// [`AudioOutput::start`]. On a real device that pull happens in the real-time
-/// callback, which must never allocate, lock or block (spec §2.3).
+/// The output pulls by calling [`OutputSource::fill`] on the source it's given
+/// in [`AudioOutput::start`]. On a real device that happens in the real-time
+/// callback (spec §2.3).
 pub trait AudioOutput: Send {
     /// The rate the output runs at. Normal mode never changes it.
     fn sample_rate(&self) -> u32;
     fn channels(&self) -> u16;
     /// Start pulling from `source`. Called once, before the first samples.
-    fn start(&mut self, source: rtrb::Consumer<f32>) -> Result<(), String>;
-    /// Stop pulling (output silence) until [`AudioOutput::resume`].
-    fn pause(&mut self);
-    fn resume(&mut self);
+    fn start(&mut self, source: OutputSource) -> Result<(), String>;
 }
 
 /// How much audio the ring holds ahead of the output.
 const RING_SECONDS: f64 = 2.0;
+/// How long before the end of the Track being decoded the next one is opened,
+/// so a slow disk or a Missing file is found out in good time.
+const PRIME_AHEAD: Duration = Duration::from_secs(15);
 /// How long the engine waits for a command when it has nothing else to do.
 const IDLE_POLL: Duration = Duration::from_millis(5);
 
@@ -56,12 +63,15 @@ impl Engine {
         report: impl FnMut(Message) + Send + 'static,
     ) -> EngineHandle {
         let (tx, rx) = crossbeam_channel::unbounded();
+        let shared = Shared::new();
+        let clock = PlayClock::new(Arc::clone(&shared), output.sample_rate());
         let thread = thread::Builder::new()
             .name("engine".into())
-            .spawn(move || EngineThread::new(output, Box::new(report)).run(rx))
+            .spawn(move || EngineThread::new(output, shared, Box::new(report)).run(rx))
             .expect("the engine thread starts");
         EngineHandle {
             commands: tx,
+            clock,
             thread: Some(thread),
         }
     }
@@ -70,7 +80,15 @@ impl Engine {
 /// The core's handle on the engine thread. Dropping it stops the engine.
 pub struct EngineHandle {
     commands: Sender<PlayerCommand>,
+    clock: PlayClock,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+impl EngineHandle {
+    /// The position in the Track being heard, for the UI to draw.
+    pub fn clock(&self) -> PlayClock {
+        self.clock.clone()
+    }
 }
 
 impl Player for EngineHandle {
@@ -91,8 +109,37 @@ impl Drop for EngineHandle {
     }
 }
 
+/// Why a Track couldn't be opened.
+enum OpenError {
+    /// The file has gone.
+    Missing,
+    Unplayable(String),
+}
+
+impl From<String> for OpenError {
+    fn from(e: String) -> Self {
+        OpenError::Unplayable(e)
+    }
+}
+
+impl From<&str> for OpenError {
+    fn from(e: &str) -> Self {
+        OpenError::Unplayable(e.to_string())
+    }
+}
+
 /// A Track being decoded.
 struct Decoding {
+    entry: EntryId,
+    path: PathBuf,
+    rate: u32,
+    time_base: Option<TimeBase>,
+    /// After a seek: decoded frames before this timestamp are dropped.
+    skip_until: Option<Timestamp>,
+    /// The Track's length in frames, when the file says.
+    num_frames: Option<u64>,
+    /// Frames decoded so far, at the Track's rate.
+    decoded: u64,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -104,23 +151,87 @@ struct Decoding {
     finished: bool,
 }
 
+impl Decoding {
+    /// After a seek, how many frames of a packet starting at `pts` come before
+    /// the point sought. Clears the seek once a packet reaches it.
+    /// The Track's length, if the file says.
+    fn total(&self) -> Option<Duration> {
+        self.num_frames
+            .map(|n| Duration::from_secs_f64(n as f64 / f64::from(self.rate)))
+    }
+
+    /// How much of the Track is left to decode; the maximum if the file
+    /// doesn't say how long it is.
+    fn remaining(&self) -> Duration {
+        match self.num_frames {
+            Some(n) => Duration::from_secs_f64(
+                n.saturating_sub(self.decoded) as f64 / f64::from(self.rate),
+            ),
+            None => Duration::MAX,
+        }
+    }
+
+    fn frames_before_seek_point(&mut self, pts: Timestamp) -> usize {
+        let Some(until) = self.skip_until else {
+            return 0;
+        };
+        let ahead = until.get() - pts.get();
+        if ahead <= 0 {
+            self.skip_until = None;
+            return 0;
+        }
+        // Timestamps count in the time base; frames count at the Track's rate.
+        let seconds = match self.time_base {
+            Some(tb) => ahead as f64 * f64::from(tb.numer.get()) / f64::from(tb.denom.get()),
+            None => ahead as f64 / f64::from(self.rate),
+        };
+        (seconds * f64::from(self.rate)).round() as usize
+    }
+}
+
 struct EngineThread {
     output: Box<dyn AudioOutput>,
     report: Box<dyn FnMut(Message) + Send>,
     ring: Option<rtrb::Producer<f32>>,
+    clock: PlayClock,
+    shared: Arc<Shared>,
+    /// Frames pushed into the ring so far.
+    written: u64,
+    /// Where each following Track starts, in ring frames, until it's heard.
+    boundaries: VecDeque<(u64, NextTrack, Option<Duration>)>,
+    /// The Track the output is playing now.
+    heard: Option<NextTrack>,
+    /// Whole seconds of audio played when the core last heard the position.
+    seconds_reported: u64,
     track: Option<Decoding>,
+    /// The Track to follow the one being decoded.
+    next: Option<NextTrack>,
+    /// That Track, opened ahead of time (see [`PRIME_AHEAD`]).
+    primed: Option<(NextTrack, Decoding)>,
     paused: bool,
     scratch: Vec<f32>,
     remixed: Vec<f32>,
 }
 
 impl EngineThread {
-    fn new(output: Box<dyn AudioOutput>, report: Box<dyn FnMut(Message) + Send>) -> Self {
+    fn new(
+        output: Box<dyn AudioOutput>,
+        shared: Arc<Shared>,
+        report: Box<dyn FnMut(Message) + Send>,
+    ) -> Self {
         EngineThread {
+            clock: PlayClock::new(Arc::clone(&shared), output.sample_rate()),
             output,
             report,
             ring: None,
+            shared,
+            written: 0,
+            boundaries: VecDeque::new(),
+            heard: None,
+            seconds_reported: 0,
             track: None,
+            next: None,
+            primed: None,
             paused: false,
             scratch: Vec::new(),
             remixed: Vec::new(),
@@ -129,6 +240,7 @@ impl EngineThread {
 
     fn run(mut self, commands: Receiver<PlayerCommand>) {
         loop {
+            self.report_progress();
             let busy = self.track.is_some() && !self.paused;
             let command = if busy {
                 match commands.try_recv() {
@@ -158,23 +270,128 @@ impl EngineThread {
 
     fn apply(&mut self, command: PlayerCommand) {
         match command {
-            PlayerCommand::Play(path) => match self.open(&path) {
+            PlayerCommand::SetNext(next) => {
+                self.next = next;
+                self.primed = None;
+            }
+            PlayerCommand::Play { entry, path } => match self.open(entry, &path) {
                 Ok(track) => {
                     self.ensure_started();
+                    self.discard_ring();
+                    self.shared.set_total(track.total());
+                    self.set_position(Duration::ZERO);
+                    self.heard = Some(NextTrack { entry, path });
+                    self.next = None;
+                    self.primed = None;
                     self.track = Some(track);
                     self.paused = false;
-                    self.output.resume();
+                    self.shared.paused.store(false, Ordering::Release);
                 }
-                Err(e) => (self.report)(Message::PlaybackError(format!("{}: {e}", path.display()))),
+                Err(e) => self.report_unopened(entry, &path, e),
             },
             PlayerCommand::Pause => {
                 self.paused = true;
-                self.output.pause();
+                self.shared.paused.store(true, Ordering::Release);
             }
             PlayerCommand::Resume => {
                 self.paused = false;
-                self.output.resume();
+                self.shared.paused.store(false, Ordering::Release);
             }
+            PlayerCommand::Seek(to) => self.seek(to),
+            PlayerCommand::SetVolume(volume) => {
+                let volume = volume.clamp(0.0, 1.0);
+                let gain = volume * volume * volume;
+                self.shared.gain.store(gain.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Everything in the ring is stale: the output drops it unheard.
+    fn discard_ring(&mut self) {
+        self.shared.skip_to.store(self.written, Ordering::Release);
+        self.boundaries.clear();
+    }
+
+    /// The Track being heard is at `position` as of the next frame written.
+    fn set_position(&self, position: Duration) {
+        let offset = (position.as_secs_f64() * f64::from(self.output.sample_rate())).round();
+        let origin = self.written as i64 - offset as i64;
+        self.shared.origin.store(origin, Ordering::Release);
+    }
+
+    fn seek(&mut self, to: Duration) {
+        let Some(heard) = self.heard.clone() else {
+            return;
+        };
+        self.discard_ring();
+        self.set_position(to);
+        // The Track being decoded may be the next one already: go back to the
+        // one being heard, and follow it with the next one again.
+        if self.track.as_ref().is_none_or(|t| t.entry != heard.entry) {
+            if let Some(t) = self.track.take() {
+                self.next = Some(NextTrack {
+                    entry: t.entry,
+                    path: t.path,
+                });
+                self.primed = None;
+            }
+            match self.open(heard.entry, &heard.path) {
+                Ok(track) => self.track = Some(track),
+                Err(e) => {
+                    self.report_unopened(heard.entry, &heard.path, e);
+                    return;
+                }
+            }
+        }
+        let out_rate = self.output.sample_rate();
+        let out_channels = usize::from(self.output.channels());
+        let Some(track) = self.track.as_mut() else {
+            return;
+        };
+        let Some(time) = Time::try_from_secs_f64(to.as_secs_f64()) else {
+            return;
+        };
+        let target = SeekTo::Time {
+            time,
+            track_id: Some(track.track_id),
+        };
+        match track.format.seek(SeekMode::Accurate, target) {
+            Ok(seeked) => {
+                track.decoder.reset();
+                track.skip_until = Some(seeked.required_ts);
+                track.decoded = (to.as_secs_f64() * f64::from(track.rate)).round() as u64;
+                track.pending.clear();
+                track.finished = false;
+                if track.resampler.is_some() {
+                    track.resampler = StreamResampler::new(track.rate, out_rate, out_channels).ok();
+                }
+            }
+            Err(e) => {
+                let message = format!("{}: seeking: {e}", heard.path.display());
+                (self.report)(Message::PlaybackError(message));
+            }
+        }
+    }
+
+    /// Tell the core the position each second of audio played, and about every
+    /// Track boundary the output has now played past.
+    fn report_progress(&mut self) {
+        let seconds =
+            self.shared.played.load(Ordering::Acquire) / u64::from(self.output.sample_rate());
+        if seconds > self.seconds_reported {
+            self.seconds_reported = seconds;
+            (self.report)(Message::Position(self.clock.elapsed()));
+        }
+        let consumed = self.shared.consumed.load(Ordering::Acquire);
+        while let Some((at, _, _)) = self.boundaries.front() {
+            if consumed <= *at {
+                break;
+            }
+            let (at, track, total) = self.boundaries.pop_front().expect("checked above");
+            self.shared.origin.store(at as i64, Ordering::Release);
+            self.shared.set_total(total);
+            (self.report)(Message::TrackStarted(track.entry));
+            self.heard = Some(track);
         }
     }
 
@@ -186,15 +403,29 @@ impl EngineThread {
             * f64::from(self.output.channels())
             * RING_SECONDS) as usize;
         let (producer, consumer) = rtrb::RingBuffer::new(capacity);
-        if let Err(e) = self.output.start(consumer) {
+        let channels = usize::from(self.output.channels());
+        let source = OutputSource::new(consumer, Arc::clone(&self.shared), channels);
+        if let Err(e) = self.output.start(source) {
             (self.report)(Message::PlaybackError(format!("audio output: {e}")));
             return;
         }
         self.ring = Some(producer);
     }
 
-    fn open(&self, path: &Path) -> Result<Decoding, String> {
-        let file = File::open(path).map_err(|e| e.to_string())?;
+    /// Report a Track that couldn't be opened.
+    fn report_unopened(&mut self, entry: EntryId, path: &Path, error: OpenError) {
+        let message = match error {
+            OpenError::Missing => Message::TrackMissing(entry),
+            OpenError::Unplayable(e) => Message::PlaybackError(format!("{}: {e}", path.display())),
+        };
+        (self.report)(message);
+    }
+
+    fn open(&self, entry: EntryId, path: &Path) -> Result<Decoding, OpenError> {
+        let file = File::open(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => OpenError::Missing,
+            _ => OpenError::Unplayable(e.to_string()),
+        })?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -217,6 +448,8 @@ impl EngineThread {
             .and_then(|p| p.audio())
             .ok_or("no audio codec parameters")?;
         let channels = params.channels.as_ref().map_or(2, |c| c.count());
+        let time_base = track.time_base;
+        let num_frames = track.num_frames;
         let out_rate = self.output.sample_rate();
         let track_rate = params.sample_rate.unwrap_or(out_rate);
         let resampler = if track_rate == out_rate {
@@ -232,6 +465,13 @@ impl EngineThread {
             .make_audio_decoder(params, &AudioDecoderOptions::default())
             .map_err(|e| e.to_string())?;
         Ok(Decoding {
+            entry,
+            path: path.to_path_buf(),
+            rate: track_rate,
+            time_base,
+            skip_until: None,
+            num_frames,
+            decoded: 0,
             track_id: track.id,
             format,
             decoder,
@@ -255,12 +495,31 @@ impl EngineThread {
             }
             if let Ok(chunk) = ring.write_chunk_uninit(n) {
                 chunk.fill_from_iter(track.pending.drain(..n));
+                self.written += (n / usize::from(self.output.channels())) as u64;
             }
+            return true;
+        }
+        if self.next.is_some() && (track.finished || track.remaining() <= PRIME_AHEAD) {
+            let next = self.next.take().expect("checked above");
+            match self.open(next.entry, &next.path) {
+                Ok(following) => self.primed = Some((next, following)),
+                Err(e) => self.report_unopened(next.entry, &next.path, e),
+            }
+            return true;
+        }
+        if track.finished
+            && let Some((next, following)) = self.primed.take()
+        {
+            // Carry straight on into the same ring: no gap.
+            let total = following.total();
+            self.track = Some(following);
+            // Reported once the output pulls this frame: when it's heard.
+            self.boundaries.push_back((self.written, next, total));
             return true;
         }
         if track.finished {
             // Report the end once the output has played everything in the ring.
-            if ring.slots() == ring.buffer().capacity() {
+            if self.shared.consumed.load(Ordering::Acquire) >= self.written {
                 self.track = None;
                 (self.report)(Message::TrackEnded);
                 return true;
@@ -274,9 +533,12 @@ impl EngineThread {
                     Ok(buf) => {
                         self.scratch.resize(buf.samples_interleaved(), 0.0);
                         buf.copy_to_slice_interleaved(&mut self.scratch);
+                        let skip = track.frames_before_seek_point(packet.pts);
+                        let skip = (skip * track.channels).min(self.scratch.len());
+                        track.decoded += ((self.scratch.len() - skip) / track.channels) as u64;
                         self.remixed.clear();
                         remix(
-                            &self.scratch,
+                            &self.scratch[skip..],
                             track.channels,
                             out_channels,
                             &mut self.remixed,

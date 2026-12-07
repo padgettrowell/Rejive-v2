@@ -1,23 +1,22 @@
-//! A recording [`AudioOutput`] for tests (spec §10.1). It keeps every sample it
-//! pulls. Free-running, it pulls as fast as samples arrive; manual, it pulls
-//! only when the test calls [`RecordingOutput::pull`], like a device callback.
+//! A recording [`AudioOutput`] for tests (spec §10.1). It keeps every frame
+//! [`OutputSource::fill`] supplies, so tests run the device callback's code.
+//! Free-running, it pulls as fast as samples arrive; manual, it pulls only when
+//! the test calls [`RecordingOutput::pull`], like a device callback.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::AudioOutput;
+use crate::{AudioOutput, OutputSource};
 
 /// Cloning shares the recording, so a test can keep one clone to inspect.
 #[derive(Clone)]
 pub struct RecordingOutput {
     rate: u32,
     channels: u16,
-    paused: Arc<AtomicBool>,
     recorded: Arc<Mutex<Vec<f32>>>,
-    /// In manual mode, the ring, handed over by `start`.
-    manual: Option<Arc<Mutex<Option<rtrb::Consumer<f32>>>>>,
+    /// In manual mode, the source, handed over by `start`.
+    manual: Option<Arc<Mutex<Option<OutputSource>>>>,
 }
 
 impl RecordingOutput {
@@ -25,7 +24,6 @@ impl RecordingOutput {
         RecordingOutput {
             rate,
             channels,
-            paused: Arc::new(AtomicBool::new(false)),
             recorded: Arc::new(Mutex::new(Vec::new())),
             manual: None,
         }
@@ -40,34 +38,26 @@ impl RecordingOutput {
     }
 
     /// Manual mode: pull up to `frames` frames, as one device callback would.
-    /// While paused it pulls nothing. Returns the frames recorded.
+    /// Returns the frames that came from the ring, which are what's recorded.
     pub fn pull(&self, frames: usize) -> usize {
         let manual = self.manual.as_ref().expect("pull is for manual outputs");
-        let mut ring = manual.lock().unwrap();
-        let Some(source) = ring.as_mut() else {
+        let mut source = manual.lock().unwrap();
+        let Some(source) = source.as_mut() else {
             return 0;
         };
-        if self.paused.load(Ordering::Acquire) {
-            return 0;
-        }
-        let channels = usize::from(self.channels);
-        let n = source.slots().min(frames * channels) / channels * channels;
-        if n == 0 {
-            return 0;
-        }
-        let chunk = source.read_chunk(n).expect("slots are readable");
-        let (a, b) = chunk.as_slices();
-        let mut recorded = self.recorded.lock().unwrap();
-        recorded.extend_from_slice(a);
-        recorded.extend_from_slice(b);
-        drop(recorded);
-        chunk.commit_all();
-        n / channels
+        let mut buffer = vec![0.0; frames * usize::from(self.channels)];
+        let filled = source.fill(&mut buffer);
+        self.keep(&buffer[..filled * usize::from(self.channels)]);
+        filled
     }
 
     /// Every sample received so far, interleaved.
     pub fn recorded(&self) -> Vec<f32> {
         self.recorded.lock().unwrap().clone()
+    }
+
+    fn keep(&self, samples: &[f32]) {
+        self.recorded.lock().unwrap().extend_from_slice(samples);
     }
 }
 
@@ -80,44 +70,27 @@ impl AudioOutput for RecordingOutput {
         self.channels
     }
 
-    fn start(&mut self, mut source: rtrb::Consumer<f32>) -> Result<(), String> {
+    fn start(&mut self, mut source: OutputSource) -> Result<(), String> {
         if let Some(manual) = &self.manual {
             *manual.lock().unwrap() = Some(source);
             return Ok(());
         }
-        let paused = Arc::clone(&self.paused);
-        let recorded = Arc::clone(&self.recorded);
+        let this = self.clone();
+        let channels = usize::from(self.channels);
         thread::spawn(move || {
+            let mut buffer = vec![0.0; 1024 * channels];
             loop {
-                if paused.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(1));
+                let filled = source.fill(&mut buffer);
+                if filled > 0 {
+                    this.keep(&buffer[..filled * channels]);
                     continue;
                 }
-                let available = source.slots();
-                if available == 0 {
-                    if source.is_abandoned() {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
+                if source.is_finished() {
+                    return;
                 }
-                let chunk = source.read_chunk(available).expect("slots are readable");
-                let (a, b) = chunk.as_slices();
-                let mut recorded = recorded.lock().unwrap();
-                recorded.extend_from_slice(a);
-                recorded.extend_from_slice(b);
-                drop(recorded);
-                chunk.commit_all();
+                thread::sleep(Duration::from_millis(1));
             }
         });
         Ok(())
-    }
-
-    fn pause(&mut self) {
-        self.paused.store(true, Ordering::Release);
-    }
-
-    fn resume(&mut self) {
-        self.paused.store(false, Ordering::Release);
     }
 }

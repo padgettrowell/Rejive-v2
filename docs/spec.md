@@ -135,7 +135,7 @@ Plain `std::thread` with `crossbeam-channel`. No async runtime.
 
 **Seek and rate changes**
 
-- Seek, Next and Previous bump a generation number. The callback drops samples from an old generation (outputting silence), and the engine refills from the new position.
+- Seek, Next and Previous mark the ring's write position. The callback discards everything before the mark unheard, and the engine refills from the new position. The play clock counts from the mark, so it shows the new position at once.
 - Bit-perfect mode, at a Track boundary with a different rate: the engine waits for the ring to drain, closes the stream, reopens at the new rate and carries on.
 - cpal's error callback and an OS device-change listener (a CoreAudio property listener on macOS, `IMMNotificationClient` on Windows) only post a message to the engine, which reopens the output (see [3.2](#32-normal-mode-default)).
 
@@ -222,9 +222,11 @@ A line under the Player shows the Signal path for the Current Track. It replaces
 ([v1 feature scope per platform](https://github.com/padgettrowell/Rejive-v2/issues/7), [Library model](https://github.com/padgettrowell/Rejive-v2/issues/6))
 
 - Play/Pause, Next, Previous, seek, volume.
-- **Previous** restarts the Current Track if more than 5 seconds have played. Otherwise it goes to the previous Track.
+- **Previous** restarts the Current Track if more than 5 seconds have played. Otherwise it goes to the previous Track. With Random on, "previous" means the Track played before this one: Previous goes back through what Random played.
+- **Next** on the last Track, and the end of the Queue, stop playback back at the first Track.
+- **Volume** follows a perceptual (cubic) curve: half-way on the slider is 0.5³ of full scale.
 - **Shuffle** randomly reorders the Queue once. It never changes a Playlist.
-- **Random** picks the next Track at random from the Queue, leaving its order untouched. It's a saved setting.
+- **Random** picks the next Track at random from the Queue, leaving its order untouched. It never picks the Current Track again unless it's the only one, and never stops on its own. It's a saved setting.
 - A **Missing** Track in the Queue is skipped.
 - Playing a Track whose Library folder is **Unreachable** shows a clear "can't reach" message instead of silently skipping.
 - Launch never starts playback (see [5.5](#55-restored-at-launch)).

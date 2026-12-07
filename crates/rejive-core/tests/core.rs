@@ -2,8 +2,11 @@
 //! stand-ins for the engine and the UI (spec §2.2, §2.3).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use rejive_core::{Core, Message, PlayState, PlayerCommand, PlayerState, StateSink};
+use rejive_core::{
+    Core, EntryId, Message, NextTrack, PlayState, PlayerCommand, PlayerState, StateSink,
+};
 
 /// Records every command the core sends to the engine.
 #[derive(Default)]
@@ -26,7 +29,7 @@ impl StateSink for RecordingSink {
 }
 
 fn core() -> Core<RecordingPlayer, RecordingSink> {
-    Core::new(RecordingPlayer::default(), RecordingSink::default())
+    Core::new(RecordingPlayer::default(), RecordingSink::default(), 7)
 }
 
 #[test]
@@ -67,7 +70,13 @@ fn play_starts_the_current_track_and_reports_playing() {
 
     assert_eq!(
         core.player().0,
-        vec![PlayerCommand::Play(PathBuf::from("/music/a.flac"))]
+        vec![
+            PlayerCommand::Play {
+                entry: EntryId(1),
+                path: PathBuf::from("/music/a.flac"),
+            },
+            PlayerCommand::SetNext(None),
+        ]
     );
     assert_eq!(core.sink().0.last().unwrap().play_state, PlayState::Playing);
 }
@@ -83,7 +92,11 @@ fn pause_pauses_the_engine_and_play_then_resumes_rather_than_restarting() {
     assert_eq!(
         core.player().0,
         vec![
-            PlayerCommand::Play(PathBuf::from("/music/a.flac")),
+            PlayerCommand::Play {
+                entry: EntryId(1),
+                path: PathBuf::from("/music/a.flac"),
+            },
+            PlayerCommand::SetNext(None),
             PlayerCommand::Pause,
             PlayerCommand::Resume,
         ]
@@ -104,9 +117,307 @@ fn when_the_track_ends_the_player_stops_and_play_starts_it_again_from_the_top() 
         PathBuf::from("/music/a.flac")
     );
 
+    sent(&mut core);
     core.handle(Message::Play);
     assert_eq!(
-        core.player().0.last(),
-        Some(&PlayerCommand::Play(PathBuf::from("/music/a.flac")))
+        sent(&mut core),
+        [
+            PlayerCommand::Play {
+                entry: EntryId(1),
+                path: PathBuf::from("/music/a.flac"),
+            },
+            PlayerCommand::SetNext(None),
+        ]
     );
+}
+
+fn track(n: u64) -> PathBuf {
+    PathBuf::from(format!("/music/{n}.flac"))
+}
+
+/// A core with Tracks 1..=n in the Queue: entry ids match the Track numbers.
+fn core_with_tracks(n: u64) -> Core<RecordingPlayer, RecordingSink> {
+    let mut core = core();
+    core.handle(Message::Enqueue((1..=n).map(track).collect()));
+    core
+}
+
+fn next(n: u64) -> PlayerCommand {
+    PlayerCommand::SetNext(Some(NextTrack {
+        entry: EntryId(n),
+        path: track(n),
+    }))
+}
+
+fn play_cmd(n: u64) -> PlayerCommand {
+    PlayerCommand::Play {
+        entry: EntryId(n),
+        path: track(n),
+    }
+}
+
+/// Commands sent since the last call.
+fn sent(core: &mut Core<RecordingPlayer, RecordingSink>) -> Vec<PlayerCommand> {
+    std::mem::take(&mut core.player_mut().0)
+}
+
+#[test]
+fn play_tells_the_engine_which_track_follows() {
+    let mut core = core_with_tracks(3);
+    core.handle(Message::Play);
+    assert_eq!(sent(&mut core), [play_cmd(1), next(2)]);
+}
+
+fn current(core: &Core<RecordingPlayer, RecordingSink>) -> Option<EntryId> {
+    let state = core
+        .sink()
+        .0
+        .last()
+        .expect("the Player state was published");
+    state.current.as_ref().map(|e| e.id)
+}
+
+#[test]
+fn when_the_next_track_starts_it_becomes_current_and_the_engine_hears_what_follows() {
+    let mut core = core_with_tracks(3);
+    core.handle(Message::Play);
+    sent(&mut core);
+
+    core.handle(Message::TrackStarted(EntryId(2)));
+    assert_eq!(current(&core), Some(EntryId(2)));
+    assert_eq!(core.sink().0.last().unwrap().play_state, PlayState::Playing);
+    assert_eq!(sent(&mut core), [next(3)]);
+
+    core.handle(Message::TrackStarted(EntryId(3)));
+    assert_eq!(current(&core), Some(EntryId(3)));
+    assert_eq!(sent(&mut core), [PlayerCommand::SetNext(None)]);
+}
+
+#[test]
+fn when_the_queue_ends_the_player_stops_back_at_the_first_track() {
+    let mut core = core_with_tracks(3);
+    core.handle(Message::Play);
+    core.handle(Message::TrackStarted(EntryId(2)));
+    core.handle(Message::TrackStarted(EntryId(3)));
+    sent(&mut core);
+    core.handle(Message::TrackEnded);
+
+    assert_eq!(current(&core), Some(EntryId(1)));
+    assert_eq!(core.sink().0.last().unwrap().play_state, PlayState::Stopped);
+    assert!(sent(&mut core).is_empty(), "the engine has already stopped");
+    core.handle(Message::Play);
+    assert_eq!(sent(&mut core), [play_cmd(1), next(2)]);
+}
+
+fn play_state(core: &Core<RecordingPlayer, RecordingSink>) -> PlayState {
+    core.sink()
+        .0
+        .last()
+        .expect("the Player state was published")
+        .play_state
+}
+
+#[test]
+fn next_plays_the_following_track_and_on_the_last_one_stops_back_at_the_first() {
+    let mut core = core_with_tracks(2);
+    core.handle(Message::Play);
+    sent(&mut core);
+
+    core.handle(Message::Next);
+    assert_eq!(sent(&mut core), [play_cmd(2), PlayerCommand::SetNext(None)]);
+    assert_eq!(current(&core), Some(EntryId(2)));
+    assert_eq!(play_state(&core), PlayState::Playing);
+
+    core.handle(Message::Next);
+    assert_eq!(sent(&mut core), [PlayerCommand::Pause]);
+    assert_eq!(current(&core), Some(EntryId(1)));
+    assert_eq!(play_state(&core), PlayState::Stopped);
+}
+
+#[test]
+fn next_while_paused_moves_on_without_starting_playback() {
+    let mut core = core_with_tracks(2);
+    core.handle(Message::Next);
+    assert!(sent(&mut core).is_empty());
+    assert_eq!(current(&core), Some(EntryId(2)));
+    assert_eq!(play_state(&core), PlayState::Paused);
+
+    core.handle(Message::Play);
+    assert_eq!(sent(&mut core), [play_cmd(2), PlayerCommand::SetNext(None)]);
+}
+
+#[test]
+fn previous_restarts_a_track_more_than_5_seconds_in_and_otherwise_goes_back_one() {
+    let mut core = core_with_tracks(2);
+    core.handle(Message::Play);
+    core.handle(Message::TrackStarted(EntryId(2)));
+    core.handle(Message::Position(Duration::from_secs(6)));
+    sent(&mut core);
+
+    core.handle(Message::Previous);
+    assert_eq!(sent(&mut core), [PlayerCommand::Seek(Duration::ZERO)]);
+    assert_eq!(current(&core), Some(EntryId(2)));
+
+    core.handle(Message::Position(Duration::from_secs(5)));
+    core.handle(Message::Previous);
+    assert_eq!(sent(&mut core), [play_cmd(1), next(2)]);
+    assert_eq!(current(&core), Some(EntryId(1)));
+}
+
+#[test]
+fn seeking_moves_the_engine_and_counts_towards_previous_s_5_seconds() {
+    let mut core = core_with_tracks(2);
+    core.handle(Message::Play);
+    core.handle(Message::TrackStarted(EntryId(2)));
+    sent(&mut core);
+
+    core.handle(Message::Seek(Duration::from_secs(30)));
+    assert_eq!(
+        sent(&mut core),
+        [PlayerCommand::Seek(Duration::from_secs(30))]
+    );
+    core.handle(Message::Previous);
+    assert_eq!(sent(&mut core), [PlayerCommand::Seek(Duration::ZERO)]);
+}
+
+fn missing(core: &Core<RecordingPlayer, RecordingSink>) -> Vec<EntryId> {
+    core.queue()
+        .iter()
+        .filter(|e| e.missing)
+        .map(|e| e.id)
+        .collect()
+}
+
+#[test]
+fn a_missing_current_track_is_marked_and_skipped() {
+    let mut core = core_with_tracks(3);
+    core.handle(Message::Play);
+    sent(&mut core);
+
+    core.handle(Message::TrackMissing(EntryId(1)));
+    assert_eq!(missing(&core), [EntryId(1)]);
+    assert_eq!(current(&core), Some(EntryId(2)));
+    assert_eq!(sent(&mut core), [play_cmd(2), next(3)]);
+}
+
+#[test]
+fn a_missing_next_track_is_marked_and_the_one_after_follows_instead() {
+    let mut core = core_with_tracks(3);
+    core.handle(Message::Play);
+    sent(&mut core);
+
+    core.handle(Message::TrackMissing(EntryId(2)));
+    assert_eq!(missing(&core), [EntryId(2)]);
+    assert_eq!(current(&core), Some(EntryId(1)));
+    assert_eq!(sent(&mut core), [next(3)]);
+
+    // Once marked, it's passed over without asking the engine again.
+    core.handle(Message::Next);
+    assert_eq!(sent(&mut core), [play_cmd(3), PlayerCommand::SetNext(None)]);
+}
+
+#[test]
+fn enqueuing_behind_the_last_track_lines_up_the_new_one_to_follow() {
+    let mut core = core_with_tracks(1);
+    core.handle(Message::Play);
+    sent(&mut core);
+
+    core.handle(Message::Enqueue(vec![track(2)]));
+    assert_eq!(sent(&mut core), [next(2)]);
+}
+
+#[test]
+fn volume_reaches_the_engine_and_the_player_state() {
+    let mut core = core_with_tracks(1);
+    core.handle(Message::SetVolume(0.4));
+    assert_eq!(sent(&mut core), [PlayerCommand::SetVolume(0.4)]);
+    assert_eq!(core.sink().0.last().unwrap().volume, 0.4);
+}
+
+#[test]
+fn random_never_repeats_the_current_track_and_never_stops() {
+    let mut core = core_with_tracks(4);
+    core.handle(Message::SetRandom(true));
+    core.handle(Message::Play);
+    let mut visited = std::collections::HashSet::new();
+    for _ in 0..50 {
+        let before = current(&core);
+        core.handle(Message::Next);
+        let after = current(&core).expect("a Current Track");
+        assert_ne!(Some(after), before, "Random repeated the Current Track");
+        assert_eq!(play_state(&core), PlayState::Playing, "Random stopped");
+        visited.insert(after);
+    }
+    assert_eq!(visited.len(), 4, "every Track came up: {visited:?}");
+}
+
+#[test]
+fn with_random_on_next_plays_the_track_the_engine_was_told_would_follow() {
+    let mut core = core_with_tracks(5);
+    core.handle(Message::SetRandom(true));
+    core.handle(Message::Play);
+    let lined_up = match sent(&mut core).last() {
+        Some(PlayerCommand::SetNext(Some(next))) => next.entry,
+        other => panic!("expected the next Track lined up, got {other:?}"),
+    };
+    core.handle(Message::Next);
+    assert_eq!(current(&core), Some(lined_up));
+}
+
+#[test]
+fn with_random_on_previous_goes_back_through_the_tracks_played() {
+    let mut core = core_with_tracks(5);
+    core.handle(Message::SetRandom(true));
+    core.handle(Message::Play);
+    let mut played = vec![current(&core).unwrap()];
+    for _ in 0..4 {
+        core.handle(Message::Next);
+        played.push(current(&core).unwrap());
+    }
+    for _ in 0..4 {
+        played.pop();
+        core.handle(Message::Previous);
+        assert_eq!(current(&core), played.last().copied());
+    }
+}
+
+/// The Current Tracks Random plays through with this seed.
+fn random_run(seed: u64) -> Vec<Option<EntryId>> {
+    let mut core = Core::new(RecordingPlayer::default(), RecordingSink::default(), seed);
+    core.handle(Message::Enqueue((1..=8).map(track).collect()));
+    core.handle(Message::SetRandom(true));
+    core.handle(Message::Play);
+    (0..20)
+        .map(|_| {
+            core.handle(Message::Next);
+            current(&core)
+        })
+        .collect()
+}
+
+#[test]
+fn random_follows_its_seed() {
+    assert_eq!(
+        random_run(1),
+        random_run(1),
+        "the same seed, the same order"
+    );
+    assert_ne!(random_run(1), random_run(2), "another seed, another order");
+}
+
+#[test]
+fn random_with_a_single_track_plays_it_again() {
+    let mut core = core_with_tracks(1);
+    core.handle(Message::SetRandom(true));
+    core.handle(Message::Play);
+    assert_eq!(sent(&mut core), [play_cmd(1), next(1)]);
+}
+
+#[test]
+fn a_message_that_changes_nothing_the_player_shows_publishes_nothing() {
+    let mut core = core_with_tracks(1);
+    core.handle(Message::Play);
+    let published = core.sink().0.len();
+    core.handle(Message::Position(Duration::from_secs(1)));
+    assert_eq!(core.sink().0.len(), published);
 }
