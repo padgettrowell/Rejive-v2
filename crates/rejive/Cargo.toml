@@ -6,4 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+rejive-core = { path = "../rejive-core" }
+rejive-audio = { path = "../rejive-audio" }
+crossbeam-channel.workspace = true
 rune.workspace = true
+
+[dev-dependencies]
+rejive-audio = { path = "../rejive-audio", features = ["test-support"] }
