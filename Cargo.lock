@@ -2844,6 +2844,7 @@ dependencies = [
  "rejive-audio",
  "rejive-core",
  "rune",
+ "rune-kit",
 ]
 
 [[package]]
@@ -3120,6 +3121,17 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=edb36c63ff4b94e7f48081e252a83acafb4557e6#edb36c63ff4b94e7f48081e252a83acafb4557e6"
+dependencies = [
+ "icu_normalizer",
+ "rune",
+ "rune-motion",
+ "unicode-segmentation",
 ]
 
 [[package]]

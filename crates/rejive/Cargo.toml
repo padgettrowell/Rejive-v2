@@ -10,6 +10,7 @@ rejive-core = { path = "../rejive-core" }
 rejive-audio = { path = "../rejive-audio" }
 crossbeam-channel.workspace = true
 rune.workspace = true
+rune-kit.workspace = true
 
 [dev-dependencies]
 rejive-audio = { path = "../rejive-audio", features = ["test-support"] }

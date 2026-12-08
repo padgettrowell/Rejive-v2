@@ -421,3 +421,46 @@ fn a_message_that_changes_nothing_the_player_shows_publishes_nothing() {
     core.handle(Message::Position(Duration::from_secs(1)));
     assert_eq!(core.sink().0.len(), published);
 }
+
+fn queue_ids(core: &Core<RecordingPlayer, RecordingSink>) -> Vec<u64> {
+    core.queue().iter().map(|e| e.id.0).collect()
+}
+
+#[test]
+fn shuffle_puts_the_current_track_first_and_the_rest_in_a_new_order() {
+    let mut core = core_with_tracks(8);
+    core.handle(Message::Play);
+    core.handle(Message::TrackStarted(EntryId(4)));
+    sent(&mut core);
+
+    core.handle(Message::Shuffle);
+    let order = queue_ids(&core);
+    assert_eq!(order[0], 4, "the Current Track leads: {order:?}");
+    assert_eq!(current(&core), Some(EntryId(4)));
+    let mut rest = order[1..].to_vec();
+    assert_ne!(rest, [1, 2, 3, 5, 6, 7, 8], "the rest is reordered");
+    rest.sort();
+    assert_eq!(rest, [1, 2, 3, 5, 6, 7, 8], "nothing lost or added");
+    assert_eq!(
+        sent(&mut core),
+        [next(order[1])],
+        "the engine hears the new next Track"
+    );
+}
+
+#[test]
+fn play_starts_from_where_the_track_was_sought_to_before_it_played() {
+    let mut core = core_with_tracks(2);
+    core.handle(Message::Seek(Duration::from_secs(42)));
+    assert!(sent(&mut core).is_empty(), "nothing plays yet");
+
+    core.handle(Message::Play);
+    assert_eq!(
+        sent(&mut core),
+        [
+            play_cmd(1),
+            PlayerCommand::Seek(Duration::from_secs(42)),
+            next(2)
+        ]
+    );
+}

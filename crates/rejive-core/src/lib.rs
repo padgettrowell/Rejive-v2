@@ -79,6 +79,8 @@ pub enum Message {
     SetVolume(f32),
     /// Turn Random on or off.
     SetRandom(bool),
+    /// Reorder the Queue at random, once: the Current Track first.
+    Shuffle,
     /// From the engine: this entry is now audible, following the last one
     /// without a gap.
     TrackStarted(EntryId),
@@ -268,6 +270,7 @@ impl<P: Player, S: StateSink> Core<P, S> {
                     }
                 }
             }
+            Message::Shuffle => self.shuffle(),
             Message::SetVolume(volume) => {
                 self.volume = volume.clamp(0.0, 1.0);
                 self.player.send(PlayerCommand::SetVolume(self.volume));
@@ -328,6 +331,24 @@ impl<P: Player, S: StateSink> Core<P, S> {
         }
     }
 
+    /// Reorder the Queue: the Current Track first, the rest in random order
+    /// (a Fisher–Yates shuffle from the seeded source).
+    fn shuffle(&mut self) {
+        let Some(i) = self.current else {
+            return;
+        };
+        let current = self.queue.remove(i);
+        for j in (1..self.queue.len()).rev() {
+            let k = self.rng.below(j + 1);
+            self.queue.swap(j, k);
+        }
+        self.queue.insert(0, current);
+        self.current = Some(0);
+        if self.engine_has_track {
+            self.send_next();
+        }
+    }
+
     /// Change the Current Track. Random remembers the one left behind, unless
     /// this is Previous going back through that history.
     fn move_current(&mut self, index: usize, remember: bool) {
@@ -342,7 +363,8 @@ impl<P: Player, S: StateSink> Core<P, S> {
         }
     }
 
-    /// Start the Current Track from the top.
+    /// Start the Current Track from the core's position: the top, unless it
+    /// was sought to before playing.
     fn start_current(&mut self) {
         let Some(i) = self.current else {
             return;
@@ -353,7 +375,9 @@ impl<P: Player, S: StateSink> Core<P, S> {
             path: entry.path.clone(),
         });
         self.engine_has_track = true;
-        self.position = Duration::ZERO;
+        if !self.position.is_zero() {
+            self.player.send(PlayerCommand::Seek(self.position));
+        }
         // Play clears the engine's next Track.
         self.lined_up = None;
         self.send_next();
@@ -373,6 +397,7 @@ impl<P: Player, S: StateSink> Core<P, S> {
         }
         self.engine_has_track = false;
         self.play_state = PlayState::Stopped;
+        self.position = Duration::ZERO;
         let first = self.queue.iter().position(|e| !e.missing);
         self.current = first.or((!self.queue.is_empty()).then_some(0));
     }

@@ -94,3 +94,16 @@ impl AudioOutput for RecordingOutput {
         Ok(())
     }
 }
+
+/// A play clock stopped at `elapsed` into a Track `total` long, for testing
+/// what's drawn from it.
+pub fn fixed_clock(elapsed: Duration, total: Option<Duration>) -> crate::PlayClock {
+    use std::sync::atomic::Ordering;
+    let shared = crate::output::Shared::new();
+    // At a rate of 1,000 frames a second, a frame is a millisecond.
+    shared
+        .consumed
+        .store(elapsed.as_millis() as u64, Ordering::Release);
+    shared.set_total(total);
+    crate::PlayClock::new(shared, 1_000)
+}
