@@ -96,6 +96,8 @@ pub enum Message {
     /// From the database writer: a change wasn't saved. Logged where it
     /// happened; shown to the user once the panels can show errors.
     SaveFailed(String),
+    /// Rejive is quitting: save the final position (spec §2.3).
+    Quit,
 }
 
 /// A command for the player engine.
@@ -133,12 +135,60 @@ pub trait StateSink {
     fn player_changed(&mut self, state: &PlayerState);
 }
 
+/// Where the core saves what must survive a restart (spec §5.4). Calls return
+/// at once; the saving happens elsewhere.
+pub trait Persistence {
+    /// The whole Queue, in order, replacing what was saved.
+    fn save_queue(&mut self, queue: &[QueueEntry]);
+    fn save_player(&mut self, player: &SavedPlayer);
+}
+
+/// The Player settings saved between launches (spec §5.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedPlayer {
+    /// The Current Track's position in the Queue.
+    pub current: Option<usize>,
+    /// How far into the Current Track it was.
+    pub position: Duration,
+    pub volume: f32,
+    pub random: bool,
+}
+
+impl Default for SavedPlayer {
+    fn default() -> Self {
+        SavedPlayer {
+            current: None,
+            position: Duration::ZERO,
+            volume: 1.0,
+            random: false,
+        }
+    }
+}
+
+/// A Queue entry as saved: its path and cached tags.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedEntry {
+    pub path: PathBuf,
+    pub title: String,
+}
+
+/// Everything restored at launch (spec §5.5).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saved {
+    pub queue: Vec<SavedEntry>,
+    pub player: SavedPlayer,
+}
+
+/// While playing, the position is saved after this much play (spec §5.4).
+const SAVE_POSITION_EVERY: Duration = Duration::from_secs(5);
+
 /// Previous restarts the Current Track once more than this has played.
 const PREVIOUS_RESTARTS_AFTER: Duration = Duration::from_secs(5);
 
-pub struct Core<P, S> {
+pub struct Core<P, S, D> {
     player: P,
     sink: S,
+    store: D,
     queue: Vec<QueueEntry>,
     next_id: u64,
     current: Option<usize>,
@@ -155,6 +205,8 @@ pub struct Core<P, S> {
     rng: Rng,
     /// The state last published, so an unchanged one isn't sent again.
     published: Option<PlayerState>,
+    /// The Player settings last saved, so an unchanged one isn't saved again.
+    saved: SavedPlayer,
 }
 
 /// Random's state: the pick to follow the Current Track, and the Tracks
@@ -184,12 +236,13 @@ impl Rng {
     }
 }
 
-impl<P: Player, S: StateSink> Core<P, S> {
+impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
     /// `seed` drives Random: the same seed gives the same picks.
-    pub fn new(player: P, sink: S, seed: u64) -> Self {
+    pub fn new(player: P, sink: S, store: D, seed: u64) -> Self {
         Core {
             player,
             sink,
+            store,
             queue: Vec::new(),
             next_id: 1,
             current: None,
@@ -201,10 +254,45 @@ impl<P: Player, S: StateSink> Core<P, S> {
             random: None,
             rng: Rng(seed),
             published: None,
+            saved: SavedPlayer::default(),
         }
     }
 
+    /// Pick up where the last launch left off: the Queue, and the Current
+    /// Track at its position, paused. Rejive never autoplays (spec §5.5).
+    pub fn restore(&mut self, saved: Saved) {
+        for entry in saved.queue {
+            let id = EntryId(self.next_id);
+            self.next_id += 1;
+            self.queue.push(QueueEntry {
+                id,
+                path: entry.path,
+                title: entry.title,
+                missing: false,
+            });
+        }
+        let player = saved.player;
+        self.current = player.current.filter(|&i| i < self.queue.len());
+        if self.current.is_none() && !self.queue.is_empty() {
+            self.current = Some(0);
+        }
+        if self.current.is_some() {
+            self.play_state = PlayState::Paused;
+            self.position = player.position;
+        }
+        self.random = player.random.then(RandomOrder::default);
+        self.volume = player.volume.clamp(0.0, 1.0);
+        self.player.send(PlayerCommand::SetVolume(self.volume));
+        self.saved = self.saved_player();
+        self.publish();
+    }
+
     pub fn handle(&mut self, message: Message) {
+        // These save the position whatever else changed.
+        let position_matters = matches!(
+            message,
+            Message::Seek(_) | Message::Pause | Message::TrackStarted(_) | Message::Quit
+        );
         match message {
             Message::Enqueue(paths) => {
                 let was_empty = self.queue.is_empty();
@@ -217,6 +305,7 @@ impl<P: Player, S: StateSink> Core<P, S> {
                     self.current = Some(0);
                     self.play_state = PlayState::Paused;
                 }
+                self.store.save_queue(&self.queue);
                 if self.engine_has_track {
                     self.send_next();
                 }
@@ -292,7 +381,7 @@ impl<P: Player, S: StateSink> Core<P, S> {
                 self.engine_has_track = false;
                 self.play_state = PlayState::Stopped;
             }
-            Message::SaveFailed(_) => {}
+            Message::SaveFailed(_) | Message::Quit => {}
             Message::Pause => {
                 if self.play_state == PlayState::Playing {
                     self.player.send(PlayerCommand::Pause);
@@ -300,6 +389,7 @@ impl<P: Player, S: StateSink> Core<P, S> {
                 }
             }
         }
+        self.save_player(position_matters);
         self.publish();
     }
 
@@ -318,6 +408,10 @@ impl<P: Player, S: StateSink> Core<P, S> {
 
     pub fn sink(&self) -> &S {
         &self.sink
+    }
+
+    pub fn store(&self) -> &D {
+        &self.store
     }
 
     /// Make this the Current Track, playing it if the player was playing.
@@ -348,6 +442,7 @@ impl<P: Player, S: StateSink> Core<P, S> {
         }
         self.queue.insert(0, current);
         self.current = Some(0);
+        self.store.save_queue(&self.queue);
         if self.engine_has_track {
             self.send_next();
         }
@@ -471,6 +566,32 @@ impl<P: Player, S: StateSink> Core<P, S> {
         if self.lined_up != Some(entry) {
             self.lined_up = Some(entry);
             self.player.send(PlayerCommand::SetNext(next));
+        }
+    }
+
+    fn saved_player(&self) -> SavedPlayer {
+        SavedPlayer {
+            current: self.current,
+            position: self.position,
+            volume: self.volume,
+            random: self.random.is_some(),
+        }
+    }
+
+    /// Save the Player if it changed. While playing, the position is saved
+    /// only every 5 s of play, unless `position_matters` (spec §5.4).
+    fn save_player(&mut self, position_matters: bool) {
+        let now = self.saved_player();
+        let last = &self.saved;
+        let settings_changed =
+            (now.current, now.volume, now.random) != (last.current, last.volume, last.random);
+        let moved = now.position != last.position
+            && (position_matters
+                || self.play_state != PlayState::Playing
+                || now.position.abs_diff(last.position) >= SAVE_POSITION_EVERY);
+        if settings_changed || moved {
+            self.store.save_player(&now);
+            self.saved = now;
         }
     }
 

@@ -3,6 +3,7 @@
 
 pub mod layout;
 pub mod log;
+pub mod persistence;
 pub mod ui;
 
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use std::thread;
 
 use crossbeam_channel::Sender;
 use rejive_audio::{AudioOutput, Engine, PlayClock};
-use rejive_core::{Core, Message, StateSink};
+use rejive_core::{Core, Message, Persistence, Saved, StateSink};
 
 /// What the core thread takes: domain messages, plus the order to stop.
 enum CoreInput {
@@ -25,9 +26,15 @@ pub struct App {
     core_thread: thread::JoinHandle<()>,
 }
 
-/// Start the core and engine threads. The engine plays into `output`, and Player
-/// states are published to `sink` from the core thread.
-pub fn start(output: Box<dyn AudioOutput>, sink: impl StateSink + Send + 'static) -> App {
+/// Start the core and engine threads. The engine plays into `output`, Player
+/// states are published to `sink` from the core thread, and changes are saved
+/// to `store`. The core starts from `saved`: the last launch's Queue, paused.
+pub fn start(
+    output: Box<dyn AudioOutput>,
+    sink: impl StateSink + Send + 'static,
+    store: impl Persistence + Send + 'static,
+    saved: Saved,
+) -> App {
     let (tx, rx) = crossbeam_channel::unbounded();
     let reports = tx.clone();
     // The engine reports into the same channel as everything else, so the core
@@ -42,11 +49,16 @@ pub fn start(output: Box<dyn AudioOutput>, sink: impl StateSink + Send + 'static
     let core_thread = thread::Builder::new()
         .name("core".into())
         .spawn(move || {
-            let mut core = Core::new(engine, sink, random_seed());
+            let mut core = Core::new(engine, sink, store, random_seed());
+            core.restore(saved);
             for input in rx {
                 match input {
                     CoreInput::Message(m) => core.handle(m),
-                    CoreInput::Quit => break,
+                    CoreInput::Quit => {
+                        // The final position is saved before anything stops.
+                        core.handle(Message::Quit);
+                        break;
+                    }
                 }
             }
             // Dropping the core drops the engine handle, which stops and joins

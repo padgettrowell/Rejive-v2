@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Sender;
+use rejive_core::SavedEntry;
 use rusqlite::{Connection, params};
 
 /// The database's file name inside the data folder.
@@ -230,6 +231,22 @@ impl Database {
             .collect()
     }
 
+    /// The saved Queue, in order, read once at launch.
+    pub fn queue(&self) -> rusqlite::Result<Vec<SavedEntry>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path, title FROM queue_entry ORDER BY position")?;
+        stmt.query_map([], |r| {
+            let path: String = r.get(0)?;
+            let title: Option<String> = r.get(1)?;
+            Ok(SavedEntry {
+                title: title.unwrap_or_default(),
+                path: PathBuf::from(path),
+            })
+        })?
+        .collect()
+    }
+
     /// Hand the connection to a writer thread. A failed write is passed to
     /// `on_error` on that thread.
     pub fn into_writer(self, on_error: impl Fn(String) + Send + 'static) -> Writer {
@@ -239,8 +256,12 @@ impl Database {
             .name("sqlite writer".into())
             .spawn(move || {
                 for write in rx {
-                    let Write::Settings(rows) = write else { break };
-                    if let Err(e) = save_settings(&mut conn, &rows) {
+                    let saved = match write {
+                        Write::Settings(rows) => save_settings(&mut conn, &rows),
+                        Write::Queue(entries) => save_queue(&mut conn, &entries),
+                        Write::Close => break,
+                    };
+                    if let Err(e) = saved {
                         on_error(e.to_string());
                     }
                 }
@@ -256,6 +277,8 @@ impl Database {
 /// One change for the writer to save, in its own transaction (spec §5.4).
 enum Write {
     Settings(Vec<(String, String)>),
+    /// The whole Queue, replacing what was saved.
+    Queue(Vec<SavedEntry>),
     /// Everything sent before this is saved; stop.
     Close,
 }
@@ -272,6 +295,23 @@ fn save_settings(conn: &mut Connection, rows: &[(String, String)]) -> rusqlite::
     tx.commit()
 }
 
+fn save_queue(conn: &mut Connection, entries: &[SavedEntry]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM queue_entry", [])?;
+    {
+        let mut insert =
+            tx.prepare("INSERT INTO queue_entry (position, path, title) VALUES (?1, ?2, ?3)")?;
+        for (position, entry) in entries.iter().enumerate() {
+            insert.execute(params![
+                position as i64,
+                entry.path.to_string_lossy(),
+                entry.title
+            ])?;
+        }
+    }
+    tx.commit()
+}
+
 /// A way to send changes to the writer, for whoever makes them. The caller
 /// never waits. Changes sent after the [`Writer`] has closed are dropped.
 #[derive(Clone)]
@@ -280,6 +320,11 @@ pub struct Saver(Sender<Write>);
 impl Saver {
     pub fn set_setting(&self, key: &str, value: &str) {
         self.set_settings([(key, value)]);
+    }
+
+    /// The whole Queue, in order, replacing what was saved (spec §5.4).
+    pub fn save_queue(&self, entries: Vec<SavedEntry>) {
+        let _ = self.0.send(Write::Queue(entries));
     }
 
     /// Several settings saved together, in one transaction.
