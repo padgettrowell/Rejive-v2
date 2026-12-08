@@ -6,7 +6,9 @@ pub mod log;
 pub mod persistence;
 pub mod ui;
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crossbeam_channel::Sender;
@@ -24,6 +26,41 @@ pub struct App {
     core: Sender<CoreInput>,
     clock: PlayClock,
     core_thread: thread::JoinHandle<()>,
+    imports: Option<Sender<Vec<PathBuf>>>,
+    import_thread: thread::JoinHandle<()>,
+    quitting: Arc<AtomicBool>,
+}
+
+/// How many Tracks the import thread reads before handing them to the core,
+/// so a big folder fills the Queue as it goes.
+const IMPORT_BATCH: usize = 100;
+
+/// The import thread: turns dropped and command-line paths into Tracks, off
+/// the UI and core threads (spec §2.3), and enqueues them in order.
+fn spawn_importer(
+    core: Sender<CoreInput>,
+    quitting: Arc<AtomicBool>,
+) -> (Sender<Vec<PathBuf>>, thread::JoinHandle<()>) {
+    let (tx, rx) = crossbeam_channel::unbounded::<Vec<PathBuf>>();
+    let thread = thread::Builder::new()
+        .name("import".into())
+        .spawn(move || {
+            for paths in rx {
+                let files = rejive_library::expand(&paths);
+                for batch in files.chunks(IMPORT_BATCH) {
+                    let mut tracks = Vec::with_capacity(batch.len());
+                    for file in batch {
+                        if quitting.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        tracks.push(rejive_library::read_track(file));
+                    }
+                    let _ = core.send(CoreInput::Message(Message::Enqueue(tracks)));
+                }
+            }
+        })
+        .expect("the import thread starts");
+    (tx, thread)
 }
 
 /// Start the core and engine threads. The engine plays into `output`, Player
@@ -46,6 +83,8 @@ pub fn start(
         let _ = reports.send(CoreInput::Message(m));
     });
     let clock = engine.clock();
+    let quitting = Arc::new(AtomicBool::new(false));
+    let (imports, import_thread) = spawn_importer(tx.clone(), quitting.clone());
     let core_thread = thread::Builder::new()
         .name("core".into())
         .spawn(move || {
@@ -69,21 +108,37 @@ pub fn start(
         core: tx,
         clock,
         core_thread,
+        imports: Some(imports),
+        import_thread,
+        quitting,
     }
 }
 
-/// A cloneable way to send messages to the core, for the UI to hold.
+/// What the UI asks of the app.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// A message for the core.
+    Core(Message),
+    /// Files and folders to read and append to the Queue.
+    Import(Vec<PathBuf>),
+}
+
+/// A cloneable way to send commands to the app, for the UI to hold.
 #[derive(Clone)]
-pub struct Commands(Arc<dyn Fn(Message) + Send + Sync>);
+pub struct Commands(Arc<dyn Fn(Command) + Send + Sync>);
 
 impl Commands {
-    /// Commands that go to `send`: the core, or a test.
-    pub fn new(send: impl Fn(Message) + Send + Sync + 'static) -> Self {
+    /// Commands that go to `send`: the app, or a test.
+    pub fn new(send: impl Fn(Command) + Send + Sync + 'static) -> Self {
         Commands(Arc::new(send))
     }
 
     pub fn send(&self, message: Message) {
-        (self.0)(message);
+        (self.0)(Command::Core(message));
+    }
+
+    pub fn import(&self, paths: Vec<PathBuf>) {
+        (self.0)(Command::Import(paths));
     }
 }
 
@@ -97,15 +152,34 @@ impl App {
         self.clock.clone()
     }
 
+    /// Read these files and folders and append them to the Queue, in order.
+    pub fn import(&self, paths: Vec<PathBuf>) {
+        if let Some(imports) = &self.imports {
+            let _ = imports.send(paths);
+        }
+    }
+
     pub fn commands(&self) -> Commands {
         let core = self.core.clone();
-        Commands::new(move |m| {
-            let _ = core.send(CoreInput::Message(m));
+        let imports = self.imports.clone();
+        Commands::new(move |command| match command {
+            Command::Core(m) => {
+                let _ = core.send(CoreInput::Message(m));
+            }
+            Command::Import(paths) => {
+                if let Some(imports) = &imports {
+                    let _ = imports.send(paths);
+                }
+            }
         })
     }
 
-    /// Stop every thread and wait for them to finish.
-    pub fn quit(self) {
+    /// Stop every thread and wait for them to finish. An import under way
+    /// stops at its next file.
+    pub fn quit(mut self) {
+        self.quitting.store(true, Ordering::Relaxed);
+        drop(self.imports.take());
+        let _ = self.import_thread.join();
         let _ = self.core.send(CoreInput::Quit);
         let _ = self.core_thread.join();
     }

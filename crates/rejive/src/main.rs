@@ -92,7 +92,7 @@ fn main() {
         .handle()
         .update(move |ui, _| ui.connect(commands, Some(clock)));
     if !paths.is_empty() {
-        app.send(Message::Enqueue(paths));
+        app.import(paths);
     }
 
     window.run();

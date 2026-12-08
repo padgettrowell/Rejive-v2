@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rejive_core::{
-    Core, EntryId, Message, NextTrack, Persistence, PlayState, PlayerCommand, PlayerState, Saved,
-    SavedEntry, SavedPlayer, StateSink,
+    Core, EntryId, Message, NextTrack, Persistence, PlayState, PlayerCommand, PlayerState,
+    QueueView, Saved, SavedPlayer, StateSink, Track,
 };
 
 /// Records every command the core sends to the engine.
@@ -19,14 +19,23 @@ impl rejive_core::Player for RecordingPlayer {
     }
 }
 
-/// Records every Player state the core publishes.
+/// Records every Player state and Queue the core publishes.
 #[derive(Default)]
-struct RecordingSink(Vec<PlayerState>);
+struct RecordingSink(Vec<PlayerState>, Vec<QueueView>);
 
 impl StateSink for RecordingSink {
     fn player_changed(&mut self, state: &PlayerState) {
         self.0.push(state.clone());
     }
+
+    fn queue_changed(&mut self, queue: &QueueView) {
+        self.1.push(queue.clone());
+    }
+}
+
+/// Enqueue these files, as Tracks named by their files.
+fn enqueue(paths: Vec<PathBuf>) -> Message {
+    Message::Enqueue(paths.into_iter().map(Track::from_path).collect())
 }
 
 fn core() -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
@@ -41,7 +50,7 @@ fn core() -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
 #[test]
 fn enqueuing_onto_an_empty_queue_makes_the_first_track_current_and_paused() {
     let mut core = core();
-    core.handle(Message::Enqueue(vec![PathBuf::from(
+    core.handle(enqueue(vec![PathBuf::from(
         "/music/Artist/Album/01 Song.flac",
     )]));
 
@@ -65,7 +74,7 @@ fn enqueuing_onto_an_empty_queue_makes_the_first_track_current_and_paused() {
 
 fn core_with_one_track() -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
     let mut core = core();
-    core.handle(Message::Enqueue(vec![PathBuf::from("/music/a.flac")]));
+    core.handle(enqueue(vec![PathBuf::from("/music/a.flac")]));
     core
 }
 
@@ -144,7 +153,7 @@ fn track(n: u64) -> PathBuf {
 /// A core with Tracks 1..=n in the Queue: entry ids match the Track numbers.
 fn core_with_tracks(n: u64) -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
     let mut core = core();
-    core.handle(Message::Enqueue((1..=n).map(track).collect()));
+    core.handle(enqueue((1..=n).map(track).collect()));
     core
 }
 
@@ -328,7 +337,7 @@ fn enqueuing_behind_the_last_track_lines_up_the_new_one_to_follow() {
     core.handle(Message::Play);
     sent(&mut core);
 
-    core.handle(Message::Enqueue(vec![track(2)]));
+    core.handle(enqueue(vec![track(2)]));
     assert_eq!(sent(&mut core), [next(2)]);
 }
 
@@ -395,7 +404,7 @@ fn random_run(seed: u64) -> Vec<Option<EntryId>> {
         RecordingStore::default(),
         seed,
     );
-    core.handle(Message::Enqueue((1..=8).map(track).collect()));
+    core.handle(enqueue((1..=8).map(track).collect()));
     core.handle(Message::SetRandom(true));
     core.handle(Message::Play);
     (0..20)
@@ -498,9 +507,9 @@ fn saved(paths: &[&str], current: usize, position: u64) -> Saved {
     Saved {
         queue: paths
             .iter()
-            .map(|p| SavedEntry {
-                path: PathBuf::from(p),
+            .map(|p| Track {
                 title: format!("Title of {p}"),
+                ..Track::from_path(PathBuf::from(p))
             })
             .collect(),
         player: SavedPlayer {
@@ -565,11 +574,11 @@ fn play_after_a_restore_starts_where_the_track_was_left() {
 #[test]
 fn every_change_to_the_queue_saves_it_and_nothing_else_does() {
     let mut core = core();
-    core.handle(Message::Enqueue(vec![
+    core.handle(enqueue(vec![
         PathBuf::from("/m/a.flac"),
         PathBuf::from("/m/b.flac"),
     ]));
-    core.handle(Message::Enqueue(vec![PathBuf::from("/m/c.flac")]));
+    core.handle(enqueue(vec![PathBuf::from("/m/c.flac")]));
     core.handle(Message::Play);
     core.handle(Message::Next);
     assert_eq!(
@@ -613,7 +622,7 @@ fn player_saves(
 #[test]
 fn the_player_is_saved_as_it_changes_and_the_position_every_five_seconds_of_play() {
     let mut core = core();
-    core.handle(Message::Enqueue(vec![
+    core.handle(enqueue(vec![
         PathBuf::from("/m/a.flac"),
         PathBuf::from("/m/b.flac"),
     ]));
@@ -650,4 +659,212 @@ fn the_player_is_saved_as_it_changes_and_the_position_every_five_seconds_of_play
             (Some(1), 3, 0.5, false),  // Quit
         ]
     );
+}
+
+/// The Queues published so far, as (version, titles).
+fn published_queues(
+    core: &Core<RecordingPlayer, RecordingSink, RecordingStore>,
+) -> Vec<(u64, Vec<String>)> {
+    core.sink()
+        .1
+        .iter()
+        .map(|q| {
+            (
+                q.version,
+                q.entries.iter().map(|e| e.title.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_queue_is_published_with_a_version_that_rises_on_every_change() {
+    let mut core = core();
+    core.handle(Message::Enqueue(vec![Track {
+        artist: "Artist".into(),
+        album: "Album".into(),
+        duration: Some(secs(200)),
+        ..Track::from_path(PathBuf::from("/m/a.flac"))
+    }]));
+    core.handle(enqueue(vec![PathBuf::from("/m/b.flac")]));
+    core.handle(Message::Play);
+    core.handle(Message::SetVolume(0.5));
+    core.handle(Message::TrackMissing(EntryId(1)));
+
+    let first = &core.sink().1[0].entries[0];
+    assert_eq!(
+        (first.artist.as_str(), first.album.as_str(), first.duration),
+        ("Artist", "Album", Some(secs(200))),
+        "the Track's tags reach the Queue"
+    );
+    let queues = published_queues(&core);
+    assert_eq!(
+        queues
+            .iter()
+            .map(|(v, t)| (*v, t.len()))
+            .collect::<Vec<_>>(),
+        [(1, 1), (2, 2), (3, 2)],
+        "enqueues and the Missing mark change it; Play and volume don't"
+    );
+    assert!(core.sink().1[2].entries[0].missing);
+}
+
+fn abcd() -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
+    let mut core = core();
+    core.handle(enqueue(
+        ["a", "b", "c", "d"]
+            .map(|n| PathBuf::from(format!("/m/{n}.flac")))
+            .to_vec(),
+    ));
+    core
+}
+
+fn titles(core: &Core<RecordingPlayer, RecordingSink, RecordingStore>) -> Vec<String> {
+    core.queue().iter().map(|e| e.title.clone()).collect()
+}
+
+fn current_title(
+    core: &Core<RecordingPlayer, RecordingSink, RecordingStore>,
+) -> Option<(String, PlayState)> {
+    let state = core.sink().0.last()?;
+    Some((state.current.as_ref()?.title.clone(), state.play_state))
+}
+
+#[test]
+fn removing_tracks_keeps_the_current_one_playing_and_lines_up_what_now_follows() {
+    let mut core = abcd();
+    core.handle(Message::Play); // a, with b lined up
+    core.player_mut().0.clear();
+    core.handle(Message::Remove(vec![EntryId(2), EntryId(4)]));
+
+    assert_eq!(titles(&core), ["a", "c"]);
+    assert_eq!(current_title(&core), Some(("a".into(), PlayState::Playing)));
+    assert_eq!(
+        core.player().0,
+        [PlayerCommand::SetNext(Some(NextTrack {
+            entry: EntryId(3),
+            path: PathBuf::from("/m/c.flac")
+        }))]
+    );
+    assert_eq!(core.store().queues.last().unwrap().len(), 2, "saved");
+}
+
+#[test]
+fn removing_the_playing_track_plays_the_next_one_left() {
+    let mut core = abcd();
+    core.handle(Message::Play);
+    core.handle(Message::Remove(vec![EntryId(1), EntryId(2)]));
+    assert_eq!(titles(&core), ["c", "d"]);
+    assert_eq!(current_title(&core), Some(("c".into(), PlayState::Playing)));
+    assert!(core.player().0.contains(&PlayerCommand::Play {
+        entry: EntryId(3),
+        path: PathBuf::from("/m/c.flac")
+    }));
+}
+
+#[test]
+fn removing_the_paused_current_track_makes_the_next_one_current_without_playing() {
+    let mut core = abcd();
+    core.handle(Message::Remove(vec![EntryId(1)]));
+    assert_eq!(current_title(&core), Some(("b".into(), PlayState::Paused)));
+    assert!(core.player().0.is_empty());
+}
+
+#[test]
+fn removing_the_last_track_while_it_plays_stops_back_at_the_top() {
+    let mut core = abcd();
+    core.handle(Message::Next);
+    core.handle(Message::Next);
+    core.handle(Message::Next);
+    core.handle(Message::Play); // d
+    core.handle(Message::Remove(vec![EntryId(4)]));
+    assert_eq!(current_title(&core), Some(("a".into(), PlayState::Stopped)));
+}
+
+#[test]
+fn removing_everything_leaves_nothing_playing() {
+    let mut core = abcd();
+    core.handle(Message::Play);
+    core.handle(Message::Remove((1..=4).map(EntryId).collect()));
+    assert!(core.queue().is_empty());
+    let state = core.sink().0.last().unwrap();
+    assert_eq!(
+        (state.current.is_none(), state.play_state),
+        (true, PlayState::Stopped)
+    );
+    assert_eq!(core.store().queues.last().unwrap().len(), 0);
+}
+
+#[test]
+fn moving_tracks_keeps_their_order_and_the_current_track_and_lines_up_the_new_next() {
+    let mut core = abcd();
+    core.handle(Message::Play); // a, with b lined up
+    core.player_mut().0.clear();
+    core.handle(Message::Move {
+        entries: vec![EntryId(4), EntryId(2)],
+        before: None,
+    });
+    assert_eq!(
+        titles(&core),
+        ["a", "c", "b", "d"],
+        "b and d to the end, in Queue order"
+    );
+    assert_eq!(current_title(&core), Some(("a".into(), PlayState::Playing)));
+    assert_eq!(
+        core.player().0,
+        [PlayerCommand::SetNext(Some(NextTrack {
+            entry: EntryId(3),
+            path: PathBuf::from("/m/c.flac")
+        }))]
+    );
+    assert_eq!(core.store().queues.last().unwrap().len(), 4, "saved");
+
+    core.handle(Message::Move {
+        entries: vec![EntryId(4)],
+        before: Some(EntryId(1)),
+    });
+    assert_eq!(titles(&core), ["d", "a", "c", "b"]);
+    assert_eq!(current_title(&core), Some(("a".into(), PlayState::Playing)));
+}
+
+#[test]
+fn moving_tracks_before_one_of_themselves_puts_them_before_the_next_one_that_stays() {
+    let mut core = abcd();
+    core.handle(Message::Move {
+        entries: vec![EntryId(1), EntryId(2)],
+        before: Some(EntryId(2)),
+    });
+    assert_eq!(titles(&core), ["a", "b", "c", "d"]);
+    core.handle(Message::Move {
+        entries: vec![EntryId(1), EntryId(2)],
+        before: Some(EntryId(1)),
+    });
+    assert_eq!(titles(&core), ["a", "b", "c", "d"]);
+    assert_eq!(core.store().queues.len(), 1, "nothing moved, nothing saved");
+}
+
+#[test]
+fn playing_a_chosen_entry_makes_it_current_and_plays_it_from_the_top() {
+    let mut core = abcd();
+    core.handle(Message::Seek(secs(30)));
+    core.handle(Message::PlayEntry(EntryId(3)));
+    assert_eq!(current_title(&core), Some(("c".into(), PlayState::Playing)));
+    assert_eq!(
+        core.player().0[0],
+        PlayerCommand::Play {
+            entry: EntryId(3),
+            path: PathBuf::from("/m/c.flac")
+        },
+        "from the top: no Seek"
+    );
+    assert!(
+        !core
+            .player()
+            .0
+            .iter()
+            .any(|c| matches!(c, PlayerCommand::Seek(_)))
+    );
+
+    core.handle(Message::PlayEntry(EntryId(1)));
+    assert_eq!(current_title(&core), Some(("a".into(), PlayState::Playing)));
 }

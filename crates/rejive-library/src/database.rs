@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Sender;
-use rejive_core::SavedEntry;
+use rejive_core::Track;
 use rusqlite::{Connection, params};
 
 /// The database's file name inside the data folder.
@@ -232,16 +232,19 @@ impl Database {
     }
 
     /// The saved Queue, in order, read once at launch.
-    pub fn queue(&self) -> rusqlite::Result<Vec<SavedEntry>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT path, title FROM queue_entry ORDER BY position")?;
+    pub fn queue(&self) -> rusqlite::Result<Vec<Track>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, title, artist, album, duration_ms FROM queue_entry ORDER BY position",
+        )?;
         stmt.query_map([], |r| {
             let path: String = r.get(0)?;
-            let title: Option<String> = r.get(1)?;
-            Ok(SavedEntry {
-                title: title.unwrap_or_default(),
+            let duration: Option<i64> = r.get(4)?;
+            Ok(Track {
                 path: PathBuf::from(path),
+                title: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                artist: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                album: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                duration: duration.map(|ms| Duration::from_millis(ms.max(0) as u64)),
             })
         })?
         .collect()
@@ -278,7 +281,7 @@ impl Database {
 enum Write {
     Settings(Vec<(String, String)>),
     /// The whole Queue, replacing what was saved.
-    Queue(Vec<SavedEntry>),
+    Queue(Vec<Track>),
     /// Everything sent before this is saved; stop.
     Close,
 }
@@ -295,17 +298,22 @@ fn save_settings(conn: &mut Connection, rows: &[(String, String)]) -> rusqlite::
     tx.commit()
 }
 
-fn save_queue(conn: &mut Connection, entries: &[SavedEntry]) -> rusqlite::Result<()> {
+fn save_queue(conn: &mut Connection, entries: &[Track]) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM queue_entry", [])?;
     {
-        let mut insert =
-            tx.prepare("INSERT INTO queue_entry (position, path, title) VALUES (?1, ?2, ?3)")?;
-        for (position, entry) in entries.iter().enumerate() {
+        let mut insert = tx.prepare(
+            "INSERT INTO queue_entry (position, path, title, artist, album, duration_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for (position, track) in entries.iter().enumerate() {
             insert.execute(params![
                 position as i64,
-                entry.path.to_string_lossy(),
-                entry.title
+                track.path.to_string_lossy(),
+                track.title,
+                track.artist,
+                track.album,
+                track.duration.map(|d| d.as_millis() as i64),
             ])?;
         }
     }
@@ -323,7 +331,7 @@ impl Saver {
     }
 
     /// The whole Queue, in order, replacing what was saved (spec §5.4).
-    pub fn save_queue(&self, entries: Vec<SavedEntry>) {
+    pub fn save_queue(&self, entries: Vec<Track>) {
         let _ = self.0.send(Write::Queue(entries));
     }
 

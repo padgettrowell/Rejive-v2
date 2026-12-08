@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use rejive_core::{Persistence, QueueEntry, Saved, SavedEntry, SavedPlayer};
+use rejive_core::{Persistence, QueueEntry, Saved, SavedPlayer};
 use rejive_library::{Database, Saver};
 
 const CURRENT: &str = "player.current";
@@ -24,15 +24,8 @@ impl DatabaseStore {
 
 impl Persistence for DatabaseStore {
     fn save_queue(&mut self, queue: &[QueueEntry]) {
-        self.0.save_queue(
-            queue
-                .iter()
-                .map(|e| SavedEntry {
-                    path: e.path.clone(),
-                    title: e.title.clone(),
-                })
-                .collect(),
-        );
+        self.0
+            .save_queue(queue.iter().map(QueueEntry::track).collect());
     }
 
     fn save_player(&mut self, player: &SavedPlayer) {

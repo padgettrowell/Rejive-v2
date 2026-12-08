@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rejive_core::SavedEntry;
+use rejive_core::Track;
 use rejive_library::{Database, MIGRATIONS, Migration, Notice, OpenError, Opened};
 
 fn open(dir: &Path) -> Opened {
@@ -192,8 +192,11 @@ fn a_failed_write_comes_back_as_an_error() {
     assert!(errors[0].contains("disk on fire"), "{errors:?}");
 }
 
-fn entry(path: &str, title: &str) -> SavedEntry {
-    SavedEntry {
+fn entry(path: &str, title: &str) -> Track {
+    Track {
+        artist: format!("{title} artist"),
+        album: format!("{title} album"),
+        duration: Some(std::time::Duration::from_millis(1234)),
         path: std::path::PathBuf::from(path),
         title: title.into(),
     }

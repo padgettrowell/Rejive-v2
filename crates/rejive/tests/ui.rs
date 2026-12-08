@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rejive::Commands;
 use rejive::layout::MemoryLayoutStore;
 use rejive::ui::{self, Ui};
+use rejive::{Command, Commands};
 use rejive_core::{EntryId, Message, PlayState, PlayerState, QueueEntry};
 use rune::{Env, Runtime};
 
@@ -18,15 +18,33 @@ fn window() -> (Runtime<Ui>, mpsc::Receiver<Message>) {
 
 /// The window, its layout loaded from and saved to `store`.
 fn window_with(store: MemoryLayoutStore) -> (Runtime<Ui>, mpsc::Receiver<Message>) {
+    let (rt, rx, _) = window_importing(store);
+    (rt, rx)
+}
+
+/// The window, with the core's messages and the paths sent to import caught
+/// separately.
+fn window_importing(
+    store: MemoryLayoutStore,
+) -> (
+    Runtime<Ui>,
+    mpsc::Receiver<Message>,
+    mpsc::Receiver<Vec<PathBuf>>,
+) {
     let (tx, rx) = mpsc::channel();
-    let tx = std::sync::Mutex::new(tx);
-    let commands = Commands::new(move |m| {
-        let _ = tx.lock().unwrap().send(m);
+    let (import_tx, imports) = mpsc::channel();
+    let senders = std::sync::Mutex::new((tx, import_tx));
+    let commands = Commands::new(move |command| {
+        let senders = senders.lock().unwrap();
+        let _ = match command {
+            Command::Core(m) => senders.0.send(m).map_err(drop),
+            Command::Import(paths) => senders.1.send(paths).map_err(drop),
+        };
     });
     let mut rt = ui::app(Box::new(store)).headless_runtime((340.0, 480.0), Env::new(false, 1.0));
     rt.update(move |ui, _| ui.connect(commands, None));
     rt.frame(0.0);
-    (rt, rx)
+    (rt, rx, imports)
 }
 
 fn press(rt: &mut Runtime<Ui>, key: &str) {
