@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use rejive::layout::SettingsLayoutStore;
+use rejive::persistence::DatabaseStore;
 use rejive::ui::{self, UiSink};
 use rejive::{Commands, log};
 use rejive_audio::DeviceOutput;
@@ -43,6 +44,7 @@ fn main() {
             ))
             .show();
     }
+    let saved = rejive::persistence::saved(&opened.database);
     let settings = opened.database.settings().unwrap_or_else(|e| {
         log::write(&format!("couldn't read settings: {e}"));
         Default::default()
@@ -77,7 +79,12 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let app = rejive::start(Box::new(output), UiSink(window.handle()));
+    let app = rejive::start(
+        Box::new(output),
+        UiSink(window.handle()),
+        DatabaseStore::new(writer.saver()),
+        saved,
+    );
     let commands = app.commands();
     let _ = core.set(commands.clone());
     let clock = app.clock();

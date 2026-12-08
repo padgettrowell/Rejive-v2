@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rejive_core::{
-    Core, EntryId, Message, NextTrack, PlayState, PlayerCommand, PlayerState, StateSink,
+    Core, EntryId, Message, NextTrack, Persistence, PlayState, PlayerCommand, PlayerState, Saved,
+    SavedEntry, SavedPlayer, StateSink,
 };
 
 /// Records every command the core sends to the engine.
@@ -28,8 +29,13 @@ impl StateSink for RecordingSink {
     }
 }
 
-fn core() -> Core<RecordingPlayer, RecordingSink> {
-    Core::new(RecordingPlayer::default(), RecordingSink::default(), 7)
+fn core() -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
+    Core::new(
+        RecordingPlayer::default(),
+        RecordingSink::default(),
+        RecordingStore::default(),
+        7,
+    )
 }
 
 #[test]
@@ -57,7 +63,7 @@ fn enqueuing_onto_an_empty_queue_makes_the_first_track_current_and_paused() {
     );
 }
 
-fn core_with_one_track() -> Core<RecordingPlayer, RecordingSink> {
+fn core_with_one_track() -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
     let mut core = core();
     core.handle(Message::Enqueue(vec![PathBuf::from("/music/a.flac")]));
     core
@@ -136,7 +142,7 @@ fn track(n: u64) -> PathBuf {
 }
 
 /// A core with Tracks 1..=n in the Queue: entry ids match the Track numbers.
-fn core_with_tracks(n: u64) -> Core<RecordingPlayer, RecordingSink> {
+fn core_with_tracks(n: u64) -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
     let mut core = core();
     core.handle(Message::Enqueue((1..=n).map(track).collect()));
     core
@@ -157,7 +163,7 @@ fn play_cmd(n: u64) -> PlayerCommand {
 }
 
 /// Commands sent since the last call.
-fn sent(core: &mut Core<RecordingPlayer, RecordingSink>) -> Vec<PlayerCommand> {
+fn sent(core: &mut Core<RecordingPlayer, RecordingSink, RecordingStore>) -> Vec<PlayerCommand> {
     std::mem::take(&mut core.player_mut().0)
 }
 
@@ -168,7 +174,7 @@ fn play_tells_the_engine_which_track_follows() {
     assert_eq!(sent(&mut core), [play_cmd(1), next(2)]);
 }
 
-fn current(core: &Core<RecordingPlayer, RecordingSink>) -> Option<EntryId> {
+fn current(core: &Core<RecordingPlayer, RecordingSink, RecordingStore>) -> Option<EntryId> {
     let state = core
         .sink()
         .0
@@ -209,7 +215,7 @@ fn when_the_queue_ends_the_player_stops_back_at_the_first_track() {
     assert_eq!(sent(&mut core), [play_cmd(1), next(2)]);
 }
 
-fn play_state(core: &Core<RecordingPlayer, RecordingSink>) -> PlayState {
+fn play_state(core: &Core<RecordingPlayer, RecordingSink, RecordingStore>) -> PlayState {
     core.sink()
         .0
         .last()
@@ -280,7 +286,7 @@ fn seeking_moves_the_engine_and_counts_towards_previous_s_5_seconds() {
     assert_eq!(sent(&mut core), [PlayerCommand::Seek(Duration::ZERO)]);
 }
 
-fn missing(core: &Core<RecordingPlayer, RecordingSink>) -> Vec<EntryId> {
+fn missing(core: &Core<RecordingPlayer, RecordingSink, RecordingStore>) -> Vec<EntryId> {
     core.queue()
         .iter()
         .filter(|e| e.missing)
@@ -383,7 +389,12 @@ fn with_random_on_previous_goes_back_through_the_tracks_played() {
 
 /// The Current Tracks Random plays through with this seed.
 fn random_run(seed: u64) -> Vec<Option<EntryId>> {
-    let mut core = Core::new(RecordingPlayer::default(), RecordingSink::default(), seed);
+    let mut core = Core::new(
+        RecordingPlayer::default(),
+        RecordingSink::default(),
+        RecordingStore::default(),
+        seed,
+    );
     core.handle(Message::Enqueue((1..=8).map(track).collect()));
     core.handle(Message::SetRandom(true));
     core.handle(Message::Play);
@@ -422,7 +433,7 @@ fn a_message_that_changes_nothing_the_player_shows_publishes_nothing() {
     assert_eq!(core.sink().0.len(), published);
 }
 
-fn queue_ids(core: &Core<RecordingPlayer, RecordingSink>) -> Vec<u64> {
+fn queue_ids(core: &Core<RecordingPlayer, RecordingSink, RecordingStore>) -> Vec<u64> {
     core.queue().iter().map(|e| e.id.0).collect()
 }
 
@@ -461,6 +472,182 @@ fn play_starts_from_where_the_track_was_sought_to_before_it_played() {
             play_cmd(1),
             PlayerCommand::Seek(Duration::from_secs(42)),
             next(2)
+        ]
+    );
+}
+
+/// Records what the core asks to have saved.
+#[derive(Default)]
+struct RecordingStore {
+    queues: Vec<Vec<PathBuf>>,
+    players: Vec<SavedPlayer>,
+}
+
+impl Persistence for RecordingStore {
+    fn save_queue(&mut self, queue: &[rejive_core::QueueEntry]) {
+        self.queues
+            .push(queue.iter().map(|e| e.path.clone()).collect());
+    }
+
+    fn save_player(&mut self, player: &SavedPlayer) {
+        self.players.push(player.clone());
+    }
+}
+
+fn saved(paths: &[&str], current: usize, position: u64) -> Saved {
+    Saved {
+        queue: paths
+            .iter()
+            .map(|p| SavedEntry {
+                path: PathBuf::from(p),
+                title: format!("Title of {p}"),
+            })
+            .collect(),
+        player: SavedPlayer {
+            current: Some(current),
+            position: Duration::from_secs(position),
+            volume: 0.4,
+            random: true,
+        },
+    }
+}
+
+fn restored(saved: Saved) -> Core<RecordingPlayer, RecordingSink, RecordingStore> {
+    let mut core = core();
+    core.restore(saved);
+    core
+}
+
+#[test]
+fn a_restored_queue_opens_paused_at_its_current_track_and_never_plays_on_its_own() {
+    let core = restored(saved(&["/m/a.flac", "/m/b.flac", "/m/c.flac"], 1, 90));
+
+    let state = core
+        .sink()
+        .0
+        .last()
+        .expect("the restored state is published");
+    assert_eq!(state.play_state, PlayState::Paused);
+    let current = state.current.as_ref().unwrap();
+    assert_eq!(
+        (current.path.as_path(), current.title.as_str()),
+        (std::path::Path::new("/m/b.flac"), "Title of /m/b.flac")
+    );
+    assert_eq!((state.volume, state.random), (0.4, true));
+    assert_eq!(
+        core.player().0,
+        [PlayerCommand::SetVolume(0.4)],
+        "only the volume, no playback"
+    );
+    assert!(
+        core.store().queues.is_empty() && core.store().players.is_empty(),
+        "nothing to save yet"
+    );
+}
+
+#[test]
+fn play_after_a_restore_starts_where_the_track_was_left() {
+    let mut core = restored(saved(&["/m/a.flac", "/m/b.flac"], 1, 90));
+    core.player_mut().0.clear();
+    core.handle(Message::Play);
+    assert_eq!(
+        core.player().0[..2],
+        [
+            PlayerCommand::Play {
+                entry: EntryId(2),
+                path: PathBuf::from("/m/b.flac")
+            },
+            PlayerCommand::Seek(Duration::from_secs(90)),
+        ]
+    );
+}
+
+#[test]
+fn every_change_to_the_queue_saves_it_and_nothing_else_does() {
+    let mut core = core();
+    core.handle(Message::Enqueue(vec![
+        PathBuf::from("/m/a.flac"),
+        PathBuf::from("/m/b.flac"),
+    ]));
+    core.handle(Message::Enqueue(vec![PathBuf::from("/m/c.flac")]));
+    core.handle(Message::Play);
+    core.handle(Message::Next);
+    assert_eq!(
+        core.store().queues,
+        [
+            vec![PathBuf::from("/m/a.flac"), PathBuf::from("/m/b.flac")],
+            vec![
+                PathBuf::from("/m/a.flac"),
+                PathBuf::from("/m/b.flac"),
+                PathBuf::from("/m/c.flac")
+            ],
+        ]
+    );
+
+    core.handle(Message::Shuffle);
+    let shuffled = core.store().queues.last().unwrap().clone();
+    assert_eq!(shuffled.len(), 3);
+    assert_eq!(
+        shuffled[0],
+        PathBuf::from("/m/b.flac"),
+        "the Current Track first"
+    );
+    assert_eq!(core.store().queues.len(), 3);
+}
+
+fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+
+/// The Player saves so far, as (current, position in seconds, volume, random).
+fn player_saves(
+    core: &Core<RecordingPlayer, RecordingSink, RecordingStore>,
+) -> Vec<(Option<usize>, u64, f32, bool)> {
+    core.store()
+        .players
+        .iter()
+        .map(|p| (p.current, p.position.as_secs(), p.volume, p.random))
+        .collect()
+}
+
+#[test]
+fn the_player_is_saved_as_it_changes_and_the_position_every_five_seconds_of_play() {
+    let mut core = core();
+    core.handle(Message::Enqueue(vec![
+        PathBuf::from("/m/a.flac"),
+        PathBuf::from("/m/b.flac"),
+    ]));
+    core.handle(Message::Play);
+    for s in 1..=12 {
+        core.handle(Message::Position(secs(s)));
+    }
+    core.handle(Message::Pause);
+    core.handle(Message::SetVolume(0.5));
+    core.handle(Message::SetRandom(true));
+    core.handle(Message::SetRandom(false));
+    core.handle(Message::Seek(secs(30)));
+    core.handle(Message::Play);
+    core.handle(Message::Position(secs(31)));
+    core.handle(Message::Seek(secs(60)));
+    core.handle(Message::Position(secs(61)));
+    core.handle(Message::Next);
+    core.handle(Message::Position(secs(3)));
+    core.handle(Message::Quit);
+
+    assert_eq!(
+        player_saves(&core),
+        [
+            (Some(0), 0, 1.0, false),  // the first Track became current
+            (Some(0), 5, 1.0, false),  // five seconds of play
+            (Some(0), 10, 1.0, false), // five more
+            (Some(0), 12, 1.0, false), // Pause
+            (Some(0), 12, 0.5, false), // volume
+            (Some(0), 12, 0.5, true),  // Random on
+            (Some(0), 12, 0.5, false), // and off
+            (Some(0), 30, 0.5, false), // Seek while paused
+            (Some(0), 60, 0.5, false), // Seek while playing
+            (Some(1), 0, 0.5, false),  // Next
+            (Some(1), 3, 0.5, false),  // Quit
         ]
     );
 }

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use rejive_core::SavedEntry;
 use rejive_library::{Database, MIGRATIONS, Migration, Notice, OpenError, Opened};
 
 fn open(dir: &Path) -> Opened {
@@ -189,4 +190,36 @@ fn a_failed_write_comes_back_as_an_error() {
     let errors: Vec<String> = rx.try_iter().collect();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("disk on fire"), "{errors:?}");
+}
+
+fn entry(path: &str, title: &str) -> SavedEntry {
+    SavedEntry {
+        path: std::path::PathBuf::from(path),
+        title: title.into(),
+    }
+}
+
+#[test]
+fn a_saved_queue_reads_back_in_order_and_a_later_save_replaces_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = open(dir.path()).database.into_writer(|e| panic!("{e}"));
+    let saver = writer.saver();
+    saver.save_queue(vec![
+        entry("/m/a.flac", "A"),
+        entry("/m/b.flac", "B"),
+        entry("/m/c.flac", "C"),
+    ]);
+    saver.save_queue(vec![entry("/m/c.flac", "C"), entry("/m/a.flac", "A")]);
+    drop(writer);
+
+    assert_eq!(
+        open(dir.path()).database.queue().unwrap(),
+        [entry("/m/c.flac", "C"), entry("/m/a.flac", "A")]
+    );
+}
+
+#[test]
+fn a_new_database_has_an_empty_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(open(dir.path()).database.queue().unwrap().is_empty());
 }
