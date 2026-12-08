@@ -33,6 +33,8 @@ impl StateSink for ChannelSink {
     }
 
     fn queue_changed(&mut self, _: &rejive_core::QueueView) {}
+
+    fn signal_path_changed(&mut self, _: Option<&rejive_core::SignalPath>) {}
 }
 
 fn next_state(states: &mpsc::Receiver<PlayerState>) -> PlayState {
@@ -198,6 +200,8 @@ impl StateSink for QueueSink {
     fn queue_changed(&mut self, queue: &rejive_core::QueueView) {
         let _ = self.0.send(queue.clone());
     }
+
+    fn signal_path_changed(&mut self, _: Option<&rejive_core::SignalPath>) {}
 }
 
 #[test]

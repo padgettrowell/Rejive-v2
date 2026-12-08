@@ -12,6 +12,11 @@ rtrb.workspace = true
 rubato.workspace = true
 cpal.workspace = true
 crossbeam-channel.workspace = true
+lofty.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The CoreAudio bindings cpal already uses, for the device-rate listener.
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
 
 [features]
 # The recording AudioOutput, for tests in this crate and the rejive binary.
@@ -19,3 +24,4 @@ test-support = []
 
 [dev-dependencies]
 rejive-audio = { path = ".", features = ["test-support"] }
+tempfile.workspace = true

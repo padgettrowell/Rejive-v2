@@ -7,11 +7,14 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use rejive_core::{EntryId, Message, NextTrack, Player, PlayerCommand};
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use rejive_core::{EntryId, Message, NextTrack, Player, PlayerCommand, Quality, SignalPath};
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS,
+};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
@@ -23,7 +26,7 @@ mod output;
 mod resample;
 
 pub use device::DeviceOutput;
-pub use output::{OutputSource, PlayClock};
+pub use output::{DeviceChange, OutputSource, PlayClock};
 #[cfg(feature = "test-support")]
 pub mod testing;
 
@@ -42,8 +45,31 @@ pub trait AudioOutput: Send {
     /// The rate the output runs at. Normal mode never changes it.
     fn sample_rate(&self) -> u32;
     fn channels(&self) -> u16;
-    /// Start pulling from `source`. Called once, before the first samples.
-    fn start(&mut self, source: OutputSource) -> Result<(), String>;
+    /// Start pulling from `source`. Called before the first samples, and
+    /// again after each [`AudioOutput::reopen`]. Tell `change` whenever the
+    /// device changes under the stream: switched, gone, or at a new rate.
+    fn start(&mut self, source: OutputSource, change: DeviceChange) -> Result<(), String>;
+    /// Look at the device again (the system default device, in Normal mode).
+    /// If it's the one the stream runs on, at the same rate and channels,
+    /// leave the stream running and return `false`. Otherwise stop the stream,
+    /// take up the device's rate and channels, and return `true`: `start`
+    /// follows. An error (no device at all) also stops the stream.
+    fn reopen(&mut self) -> Result<bool, String>;
+}
+
+static LOG: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Send the engine's log lines (underruns, an output that can't be reopened)
+/// to `write`, such as the app's log file. Until then they go to stderr.
+pub fn log_to(write: fn(&str)) {
+    let _ = LOG.set(write);
+}
+
+fn log(message: &str) {
+    match LOG.get() {
+        Some(write) => write(message),
+        None => eprintln!("{message}"),
+    }
 }
 
 /// How much audio the ring holds ahead of the output.
@@ -53,6 +79,8 @@ const RING_SECONDS: f64 = 2.0;
 const PRIME_AHEAD: Duration = Duration::from_secs(15);
 /// How long the engine waits for a command when it has nothing else to do.
 const IDLE_POLL: Duration = Duration::from_millis(5);
+/// How often the engine tries again to open an output that isn't there.
+const REOPEN_RETRY: Duration = Duration::from_secs(1);
 
 pub struct Engine;
 
@@ -63,8 +91,8 @@ impl Engine {
         report: impl FnMut(Message) + Send + 'static,
     ) -> EngineHandle {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let shared = Shared::new();
-        let clock = PlayClock::new(Arc::clone(&shared), output.sample_rate());
+        let shared = Shared::new(output.sample_rate());
+        let clock = PlayClock::new(Arc::clone(&shared));
         let thread = thread::Builder::new()
             .name("engine".into())
             .spawn(move || EngineThread::new(output, shared, Box::new(report)).run(rx))
@@ -149,6 +177,18 @@ struct Decoding {
     /// Decoded samples not yet in the ring, already in the output's layout and rate.
     pending: Vec<f32>,
     finished: bool,
+    /// How it reaches the output.
+    signal: SignalPath,
+}
+
+/// Where a following Track starts in the ring, and what to tell the core when
+/// that frame is heard.
+struct Boundary {
+    /// The ring frame it starts at.
+    at: u64,
+    track: NextTrack,
+    total: Option<Duration>,
+    signal: SignalPath,
 }
 
 impl Decoding {
@@ -198,17 +238,21 @@ struct EngineThread {
     /// Frames pushed into the ring so far.
     written: u64,
     /// Where each following Track starts, in ring frames, until it's heard.
-    boundaries: VecDeque<(u64, NextTrack, Option<Duration>)>,
+    boundaries: VecDeque<Boundary>,
     /// The Track the output is playing now.
     heard: Option<NextTrack>,
     /// Whole seconds of audio played when the core last heard the position.
     seconds_reported: u64,
+    /// The underruns counted when they were last logged.
+    underruns_logged: u64,
     track: Option<Decoding>,
     /// The Track to follow the one being decoded.
     next: Option<NextTrack>,
     /// That Track, opened ahead of time (see [`PRIME_AHEAD`]).
     primed: Option<(NextTrack, Decoding)>,
     paused: bool,
+    /// The output couldn't be reopened: when to try again.
+    retry_reopen: Option<Instant>,
     scratch: Vec<f32>,
     remixed: Vec<f32>,
 }
@@ -220,7 +264,7 @@ impl EngineThread {
         report: Box<dyn FnMut(Message) + Send>,
     ) -> Self {
         EngineThread {
-            clock: PlayClock::new(Arc::clone(&shared), output.sample_rate()),
+            clock: PlayClock::new(Arc::clone(&shared)),
             output,
             report,
             ring: None,
@@ -229,10 +273,12 @@ impl EngineThread {
             boundaries: VecDeque::new(),
             heard: None,
             seconds_reported: 0,
+            underruns_logged: 0,
             track: None,
             next: None,
             primed: None,
             paused: false,
+            retry_reopen: None,
             scratch: Vec::new(),
             remixed: Vec::new(),
         }
@@ -240,6 +286,11 @@ impl EngineThread {
 
     fn run(mut self, commands: Receiver<PlayerCommand>) {
         loop {
+            if self.shared.device_changed.swap(false, Ordering::AcqRel)
+                || self.retry_reopen.is_some_and(|at| Instant::now() >= at)
+            {
+                self.reopen_output();
+            }
             self.report_progress();
             let busy = self.track.is_some() && !self.paused;
             let command = if busy {
@@ -276,6 +327,7 @@ impl EngineThread {
             }
             PlayerCommand::Play { entry, path } => match self.open(entry, &path) {
                 Ok(track) => {
+                    (self.report)(Message::SignalPath(track.signal.clone()));
                     self.ensure_started();
                     self.discard_ring();
                     self.shared.set_total(track.total());
@@ -306,8 +358,81 @@ impl EngineThread {
         }
     }
 
+    /// The device changed under the stream: open it again at its current rate
+    /// and carry on from what was last heard (spec §3.2).
+    fn reopen_output(&mut self) {
+        // While there's no device, say so once, not every second.
+        let retrying = self.retry_reopen.take().is_some();
+        // Stop the old stream first, so the position read next is final.
+        match self.output.reopen() {
+            Ok(true) => log(&format!(
+                "audio output: reopened at {} Hz, {} channels",
+                self.output.sample_rate(),
+                self.output.channels()
+            )),
+            Ok(false) => return log("audio output: device notification, nothing changed"),
+            Err(e) => {
+                if !retrying {
+                    log(&format!("audio output: reopening: {e}"));
+                }
+                self.retry_reopen = Some(Instant::now() + REOPEN_RETRY);
+                return;
+            }
+        }
+        let playing = self.track.is_some() || !self.boundaries.is_empty();
+        let position = self.clock.next_frame();
+        // The Track after the one heard, whether it's in the ring, being
+        // decoded, or still to come, is the next one again.
+        let after = self.boundaries.front().map(|b| b.track.clone());
+        let decoding = self.track.take().map(|t| NextTrack {
+            entry: t.entry,
+            path: t.path,
+        });
+        let heard_entry = self.heard.as_ref().map(|h| h.entry);
+        if let Some(next) = after.or(decoding.filter(|d| Some(d.entry) != heard_entry)) {
+            self.next = Some(next);
+        }
+        self.primed = None;
+        self.boundaries.clear();
+        // A new ring, counted from zero, at the new rate.
+        self.ring = None;
+        self.shared.feeding.store(false, Ordering::Release);
+        self.written = 0;
+        for counter in [
+            &self.shared.consumed,
+            &self.shared.played,
+            &self.shared.skip_to,
+        ] {
+            counter.store(0, Ordering::Release);
+        }
+        self.seconds_reported = 0;
+        self.shared
+            .rate
+            .store(self.output.sample_rate(), Ordering::Release);
+        self.ensure_started();
+        if self.ring.is_none() {
+            self.retry_reopen = Some(Instant::now() + REOPEN_RETRY);
+        }
+        if !playing {
+            return;
+        }
+        let Some(heard) = self.heard.clone() else {
+            return;
+        };
+        match self.open(heard.entry, &heard.path) {
+            Ok(track) => {
+                (self.report)(Message::SignalPath(track.signal.clone()));
+                self.track = Some(track);
+            }
+            Err(e) => return self.report_unopened(heard.entry, &heard.path, e),
+        }
+        self.seek(position);
+    }
+
     /// Everything in the ring is stale: the output drops it unheard.
     fn discard_ring(&mut self) {
+        // Until fresh audio is written, an empty ring is expected.
+        self.shared.feeding.store(false, Ordering::Release);
         self.shared.skip_to.store(self.written, Ordering::Release);
         self.boundaries.clear();
     }
@@ -381,15 +506,27 @@ impl EngineThread {
         if seconds > self.seconds_reported {
             self.seconds_reported = seconds;
             (self.report)(Message::Position(self.clock.elapsed()));
+            // At most once a second, so a struggling disk can't flood the log.
+            let underruns = self.clock.underruns();
+            if underruns > self.underruns_logged {
+                self.underruns_logged = underruns;
+                log(&format!("audio: {underruns} underruns so far"));
+            }
         }
         let consumed = self.shared.consumed.load(Ordering::Acquire);
-        while let Some((at, _, _)) = self.boundaries.front() {
-            if consumed <= *at {
+        while let Some(boundary) = self.boundaries.front() {
+            if consumed <= boundary.at {
                 break;
             }
-            let (at, track, total) = self.boundaries.pop_front().expect("checked above");
+            let Boundary {
+                at,
+                track,
+                total,
+                signal,
+            } = self.boundaries.pop_front().expect("checked above");
             self.shared.origin.store(at as i64, Ordering::Release);
             self.shared.set_total(total);
+            (self.report)(Message::SignalPath(signal));
             (self.report)(Message::TrackStarted(track.entry));
             self.heard = Some(track);
         }
@@ -405,7 +542,8 @@ impl EngineThread {
         let (producer, consumer) = rtrb::RingBuffer::new(capacity);
         let channels = usize::from(self.output.channels());
         let source = OutputSource::new(consumer, Arc::clone(&self.shared), channels);
-        if let Err(e) = self.output.start(source) {
+        let change = DeviceChange::new(Arc::clone(&self.shared));
+        if let Err(e) = self.output.start(source, change) {
             (self.report)(Message::PlaybackError(format!("audio output: {e}")));
             return;
         }
@@ -464,6 +602,13 @@ impl EngineThread {
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(params, &AudioDecoderOptions::default())
             .map_err(|e| e.to_string())?;
+        let signal = signal_path(
+            path,
+            params,
+            format.format_info().short_name,
+            track_rate,
+            out_rate,
+        );
         Ok(Decoding {
             entry,
             path: path.to_path_buf(),
@@ -479,6 +624,7 @@ impl EngineThread {
             resampler,
             pending: Vec::new(),
             finished: false,
+            signal,
         })
     }
 
@@ -496,6 +642,7 @@ impl EngineThread {
             if let Ok(chunk) = ring.write_chunk_uninit(n) {
                 chunk.fill_from_iter(track.pending.drain(..n));
                 self.written += (n / usize::from(self.output.channels())) as u64;
+                self.shared.feeding.store(true, Ordering::Release);
             }
             return true;
         }
@@ -511,13 +658,20 @@ impl EngineThread {
             && let Some((next, following)) = self.primed.take()
         {
             // Carry straight on into the same ring: no gap.
-            let total = following.total();
+            let boundary = Boundary {
+                at: self.written,
+                track: next,
+                total: following.total(),
+                signal: following.signal.clone(),
+            };
             self.track = Some(following);
             // Reported once the output pulls this frame: when it's heard.
-            self.boundaries.push_back((self.written, next, total));
+            self.boundaries.push_back(boundary);
             return true;
         }
         if track.finished {
+            // Nothing more is coming: the ring running out now is the end.
+            self.shared.feeding.store(false, Ordering::Release);
             // Report the end once the output has played everything in the ring.
             if self.shared.consumed.load(Ordering::Acquire) >= self.written {
                 self.track = None;
@@ -569,6 +723,63 @@ impl EngineThread {
         }
         true
     }
+}
+
+/// How a Track reaches an output at `output_rate` (spec §3.4). Compressed
+/// codecs are named; uncompressed audio by its file type.
+fn signal_path(
+    path: &Path,
+    params: &AudioCodecParameters,
+    container: &str,
+    rate: u32,
+    output_rate: u32,
+) -> SignalPath {
+    let lossy = |name: &str| {
+        (
+            name.to_string(),
+            Quality::Lossy {
+                kbps: bitrate(path),
+            },
+        )
+    };
+    let lossless = |name: &str| {
+        let bits = params.bits_per_sample;
+        (name.to_string(), Quality::Lossless { bits })
+    };
+    let (format, quality) = match params.codec {
+        CODEC_ID_MP3 => lossy("MP3"),
+        CODEC_ID_AAC => lossy("AAC"),
+        CODEC_ID_VORBIS => lossy("Vorbis"),
+        CODEC_ID_OPUS => lossy("Opus"),
+        CODEC_ID_FLAC => lossless("FLAC"),
+        CODEC_ID_ALAC => lossless("ALAC"),
+        // Everything else Rejive plays is uncompressed PCM.
+        _ => lossless(match container {
+            "wave" => "WAV",
+            "aiff" => "AIFF",
+            other => other,
+        }),
+    };
+    SignalPath {
+        format,
+        quality,
+        rate,
+        output_rate,
+    }
+}
+
+/// A compressed file's audio bitrate in kbit/s, from its own headers (an MP3's
+/// Xing or frame header, say), so cover art and tags don't skew it.
+fn bitrate(path: &Path) -> Option<u32> {
+    use lofty::config::ParseOptions;
+    use lofty::file::AudioFile;
+    let options = ParseOptions::new().read_tags(false).read_cover_art(false);
+    let file = lofty::probe::Probe::open(path)
+        .ok()?
+        .options(options)
+        .read()
+        .ok()?;
+    file.properties().audio_bitrate().filter(|&kbps| kbps > 0)
 }
 
 /// Lay interleaved samples out for the output's channel count: mono is copied to

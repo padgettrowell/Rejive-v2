@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rejive_audio::PlayClock;
-use rejive_core::{EntryId, Message, PlayState, PlayerState, QueueEntry, QueueView, StateSink};
+use rejive_core::{
+    EntryId, Message, PlayState, PlayerState, QueueEntry, QueueView, SignalPath, StateSink,
+};
 use rune::tok::{self, radius, space, type_};
 use rune::{
     App, AppHandle, AppSpec, Cx, El, GrowthSpec, Key, KeyEvent, MenuItem, ScrollSpec,
@@ -305,6 +307,8 @@ pub struct Ui {
     /// The window's size, as last placed.
     window_size: (f32, f32),
     window: WindowSlot,
+    /// How the Track being heard reaches the device; `None` when nothing is.
+    signal_path: Option<SignalPath>,
 }
 
 impl Ui {
@@ -323,6 +327,13 @@ impl Ui {
     pub fn player_changed(&mut self, state: PlayerState) -> bool {
         let changed = self.player.as_ref() != Some(&state);
         self.player = Some(state);
+        changed
+    }
+
+    /// Take a new Signal path; returns whether it changed.
+    pub fn signal_path_changed(&mut self, path: Option<SignalPath>) -> bool {
+        let changed = self.signal_path != path;
+        self.signal_path = path;
         changed
     }
 
@@ -591,6 +602,11 @@ impl StateSink for UiSink {
         let queue = queue.clone();
         self.0.update_if(move |ui, _| ui.queue_changed(queue));
     }
+
+    fn signal_path_changed(&mut self, path: Option<&SignalPath>) {
+        let path = path.cloned();
+        self.0.update_if(move |ui, _| ui.signal_path_changed(path));
+    }
 }
 
 fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
@@ -612,8 +628,31 @@ fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .on_drop_files(|ui: &mut Ui, paths: &[PathBuf], tx| ui.drop_music(paths, tx))
         .child(titlebar(ui, &look, insets))
         .child(player(ui, &look))
+        // The mini player is the Player alone, at its fixed size.
+        .children((ui.layout.queue || ui.layout.library).then(|| signal_path(ui, &look)))
         .children((ui.layout.queue || ui.layout.library).then(|| panels(ui, &look)))
 }
+
+/// The Signal path line under the Player (spec §3.4, §6.1). Empty while
+/// nothing is playing, so the panels below don't move.
+fn signal_path(ui: &Ui, look: &Look) -> El {
+    let line = ui.signal_path.as_ref().map(ToString::to_string);
+    row()
+        .key("signal-path")
+        .w_full()
+        .h(SIGNAL_PATH_HEIGHT)
+        .px(space::S3)
+        .center_y()
+        .children(line.map(|line| {
+            text(line)
+                .font(type_::LABEL)
+                .color(look.t.text_secondary)
+                .truncate()
+        }))
+}
+
+/// The Signal path line's height.
+const SIGNAL_PATH_HEIGHT: f32 = 20.0;
 
 /// The band at the top: a drag area, with the panel toggles on the right
 /// (spec §6.2).

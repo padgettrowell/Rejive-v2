@@ -27,6 +27,15 @@ pub(crate) struct Shared {
     pub(crate) total_ns: AtomicU64,
     /// The gain applied to every sample, as `f32::to_bits`.
     pub(crate) gain: AtomicU32,
+    /// The output's rate: frames a second. Changes when the output reopens.
+    pub(crate) rate: AtomicU32,
+    /// The output device changed under the stream: the engine reopens it.
+    pub(crate) device_changed: AtomicBool,
+    /// The engine has a Track's audio still to come: the ring running short
+    /// now is an underrun, not the end.
+    pub(crate) feeding: AtomicBool,
+    /// Times the output found the ring short while it was being fed.
+    pub(crate) underruns: AtomicU64,
 }
 
 /// `Shared::total_ns` when the length isn't known.
@@ -40,7 +49,7 @@ impl Shared {
         self.total_ns.store(ns, Ordering::Release);
     }
 
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(rate: u32) -> Arc<Self> {
         Arc::new(Shared {
             paused: AtomicBool::new(false),
             consumed: AtomicU64::new(0),
@@ -49,6 +58,10 @@ impl Shared {
             origin: AtomicI64::new(0),
             total_ns: AtomicU64::new(UNKNOWN),
             gain: AtomicU32::new(1.0f32.to_bits()),
+            rate: AtomicU32::new(rate),
+            device_changed: AtomicBool::new(false),
+            feeding: AtomicBool::new(false),
+            underruns: AtomicU64::new(0),
         })
     }
 }
@@ -58,12 +71,11 @@ impl Shared {
 #[derive(Clone)]
 pub struct PlayClock {
     shared: Arc<Shared>,
-    rate: u32,
 }
 
 impl PlayClock {
-    pub(crate) fn new(shared: Arc<Shared>, rate: u32) -> Self {
-        PlayClock { shared, rate }
+    pub(crate) fn new(shared: Arc<Shared>) -> Self {
+        PlayClock { shared }
     }
 
     /// How long the Track being heard is, if known.
@@ -76,11 +88,47 @@ impl PlayClock {
 
     /// How far into the Track being heard the output is.
     pub fn elapsed(&self) -> Duration {
+        let rate = u64::from(self.shared.rate.load(Ordering::Acquire));
+        Duration::from_nanos(self.frames() * 1_000_000_000 / rate)
+    }
+
+    /// Times the output ran short of audio while a Track was playing (spec
+    /// §2.3): the engine didn't keep up.
+    pub fn underruns(&self) -> u64 {
+        self.shared.underruns.load(Ordering::Acquire)
+    }
+
+    /// [`PlayClock::elapsed`] rounded up to the nanosecond, so that seeking
+    /// to it lands on the very next frame rather than one before.
+    pub(crate) fn next_frame(&self) -> Duration {
+        let rate = u64::from(self.shared.rate.load(Ordering::Acquire));
+        Duration::from_nanos((self.frames() * 1_000_000_000).div_ceil(rate))
+    }
+
+    /// Frames of the Track being heard played so far.
+    fn frames(&self) -> u64 {
         let consumed = self.shared.consumed.load(Ordering::Acquire);
         // Stale frames waiting to be discarded don't count as played.
         let heard = consumed.max(self.shared.skip_to.load(Ordering::Acquire)) as i64;
-        let frames = (heard - self.shared.origin.load(Ordering::Acquire)).max(0) as u64;
-        Duration::from_nanos(frames * 1_000_000_000 / u64::from(self.rate))
+        (heard - self.shared.origin.load(Ordering::Acquire)).max(0) as u64
+    }
+}
+
+/// Tells the engine the output device changed under the stream: it was
+/// switched, went away, or changed its rate. Safe to call from any thread,
+/// including a device's own callbacks: it only raises a flag the engine checks.
+#[derive(Clone)]
+pub struct DeviceChange {
+    shared: Arc<Shared>,
+}
+
+impl DeviceChange {
+    pub(crate) fn new(shared: Arc<Shared>) -> Self {
+        DeviceChange { shared }
+    }
+
+    pub fn notify(&self) {
+        self.shared.device_changed.store(true, Ordering::Release);
     }
 }
 
@@ -106,7 +154,8 @@ impl OutputSource {
     pub fn fill(&mut self, out: &mut [f32]) -> usize {
         self.discard_stale();
         let mut filled = 0;
-        if !self.shared.paused.load(Ordering::Acquire) {
+        let paused = self.shared.paused.load(Ordering::Acquire);
+        if !paused {
             let available = self.ring.slots() / self.channels * self.channels;
             let n = available.min(out.len() / self.channels * self.channels);
             if let Ok(chunk) = self.ring.read_chunk(n) {
@@ -125,6 +174,9 @@ impl OutputSource {
                 self.shared.consumed.fetch_add(frames, Ordering::AcqRel);
                 self.shared.played.fetch_add(frames, Ordering::AcqRel);
             }
+        }
+        if !paused && filled < out.len() && self.shared.feeding.load(Ordering::Acquire) {
+            self.shared.underruns.fetch_add(1, Ordering::AcqRel);
         }
         out[filled..].fill(0.0);
         filled / self.channels
