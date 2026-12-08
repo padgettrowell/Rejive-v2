@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rejive_core::{
-    Core, EntryId, Message, NextTrack, Persistence, PlayState, PlayerCommand, PlayerState,
-    QueueView, Saved, SavedPlayer, StateSink, Track,
+    Core, EntryId, Message, NextTrack, Persistence, PlayState, PlayerCommand, PlayerState, Quality,
+    QueueView, Saved, SavedPlayer, SignalPath, StateSink, Track,
 };
 
 /// Records every command the core sends to the engine.
@@ -19,9 +19,9 @@ impl rejive_core::Player for RecordingPlayer {
     }
 }
 
-/// Records every Player state and Queue the core publishes.
+/// Records every Player state, Queue and Signal path the core publishes.
 #[derive(Default)]
-struct RecordingSink(Vec<PlayerState>, Vec<QueueView>);
+struct RecordingSink(Vec<PlayerState>, Vec<QueueView>, Vec<Option<SignalPath>>);
 
 impl StateSink for RecordingSink {
     fn player_changed(&mut self, state: &PlayerState) {
@@ -30,6 +30,10 @@ impl StateSink for RecordingSink {
 
     fn queue_changed(&mut self, queue: &QueueView) {
         self.1.push(queue.clone());
+    }
+
+    fn signal_path_changed(&mut self, path: Option<&SignalPath>) {
+        self.2.push(path.cloned());
     }
 }
 
@@ -867,4 +871,32 @@ fn playing_a_chosen_entry_makes_it_current_and_plays_it_from_the_top() {
 
     core.handle(Message::PlayEntry(EntryId(1)));
     assert_eq!(current_title(&core), Some(("a".into(), PlayState::Playing)));
+}
+
+fn mp3_at_48k() -> SignalPath {
+    SignalPath {
+        format: "MP3".into(),
+        quality: Quality::Lossy { kbps: Some(320) },
+        rate: 44_100,
+        output_rate: 48_000,
+    }
+}
+
+#[test]
+fn the_signal_path_the_engine_reports_is_shown_until_playback_stops() {
+    let mut core = core_with_one_track();
+    core.handle(Message::Play);
+    core.handle(Message::SignalPath(mp3_at_48k()));
+    assert_eq!(core.sink().2.last(), Some(&Some(mp3_at_48k())));
+
+    let published = core.sink().2.len();
+    core.handle(Message::Position(Duration::from_secs(1)));
+    assert_eq!(
+        core.sink().2.len(),
+        published,
+        "published only when it changes"
+    );
+
+    core.handle(Message::TrackEnded);
+    assert_eq!(core.sink().2.last(), Some(&None));
 }

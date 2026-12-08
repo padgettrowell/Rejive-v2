@@ -25,6 +25,7 @@ fn main() {
         exe_dir.as_deref(),
     );
     log::init(places.as_ref().map(|p| p.data.clone()));
+    rejive_audio::log_to(log::write);
     let Some(places) = places else {
         fail("Rejive couldn't find your user folders to keep its database in.");
     };

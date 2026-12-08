@@ -424,3 +424,37 @@ fn the_mini_player_opens_with_its_own_minimum_so_it_is_never_made_taller_first()
     assert_eq!(ui::launch_min_size(&mini), (340.0, 296.0));
     assert_eq!(ui::launch_min_size(&Default::default()), (340.0, 480.0));
 }
+
+#[test]
+fn the_signal_path_shows_under_the_player_but_not_in_the_mini_player() {
+    let (mut rt, _) = window();
+    let path = rejive_core::SignalPath {
+        format: "MP3".into(),
+        quality: rejive_core::Quality::Lossy { kbps: Some(320) },
+        rate: 44_100,
+        output_rate: 48_000,
+    };
+    rt.update(move |ui, _| {
+        ui.signal_path_changed(Some(path));
+    });
+    rt.frame(0.0);
+    assert!(
+        shows(&rt, "MP3 320 → 48 kHz (resampled)"),
+        "{:?}",
+        texts(&rt)
+    );
+
+    press(&mut rt, "toggle-queue");
+    press(&mut rt, "toggle-library");
+    assert!(!has(&rt, "signal-path"), "the mini player keeps its size");
+
+    press(&mut rt, "toggle-queue");
+    rt.update(|ui, _| {
+        ui.signal_path_changed(None);
+    });
+    rt.frame(0.0);
+    assert!(
+        !shows(&rt, "MP3 320 → 48 kHz (resampled)"),
+        "nothing playing"
+    );
+}

@@ -105,6 +105,51 @@ pub struct PlayerState {
     pub random: bool,
 }
 
+/// What happens to the Current Track's audio on its way to the device: the
+/// line under the Player (spec §3.4), such as `MP3 320 → 48 kHz (resampled)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignalPath {
+    /// The codec, or for uncompressed audio the file type: FLAC, MP3, WAV…
+    pub format: String,
+    pub quality: Quality,
+    /// The Track's sample rate.
+    pub rate: u32,
+    /// The rate the device plays at.
+    pub output_rate: u32,
+}
+
+/// How much of the original a Track's file keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    /// Every sample, at this bit depth if the file says.
+    Lossless { bits: Option<u32> },
+    /// Compressed, at this average bitrate in kbit/s if known.
+    Lossy { kbps: Option<u32> },
+}
+
+impl std::fmt::Display for SignalPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.format)?;
+        match self.quality {
+            Quality::Lossless { bits: Some(bits) } => write!(f, " {bits}/{}", khz(self.rate))?,
+            Quality::Lossless { bits: None } => write!(f, " {}", khz(self.rate))?,
+            Quality::Lossy { kbps: Some(kbps) } => write!(f, " {kbps}")?,
+            Quality::Lossy { kbps: None } => {}
+        }
+        write!(f, " → {} kHz", khz(self.output_rate))?;
+        if self.rate != self.output_rate {
+            write!(f, " (resampled)")?;
+        }
+        Ok(())
+    }
+}
+
+/// A rate in kHz, with only the decimals it needs: 48, 44.1, 22.05.
+fn khz(rate: u32) -> String {
+    let text = format!("{:.2}", f64::from(rate) / 1000.0);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// Everything that can happen to the core, in the order it arrived.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
@@ -130,6 +175,9 @@ pub enum Message {
     /// From the engine: this entry is now audible, following the last one
     /// without a gap.
     TrackStarted(EntryId),
+    /// From the engine: how the Track being heard reaches the device. Sent
+    /// when a Track is first heard and whenever the output reopens.
+    SignalPath(SignalPath),
     /// From the engine: playback reached the end with nothing to follow.
     TrackEnded,
     /// From the engine, about once a second of audio played: the position in
@@ -191,6 +239,8 @@ pub trait Player {
 pub trait StateSink {
     fn player_changed(&mut self, state: &PlayerState);
     fn queue_changed(&mut self, queue: &QueueView);
+    /// The Signal path of the Track being heard; `None` when nothing is.
+    fn signal_path_changed(&mut self, path: Option<&SignalPath>);
 }
 
 /// The Queue as published: shared, so sending it copies nothing, with a
@@ -264,6 +314,10 @@ pub struct Core<P, S, D> {
     rng: Rng,
     /// The state last published, so an unchanged one isn't sent again.
     published: Option<PlayerState>,
+    /// The Signal path the engine last reported for the Track it holds.
+    signal_path: Option<SignalPath>,
+    /// The Signal path as last published.
+    published_path: Option<Option<SignalPath>>,
     /// The Player settings last saved, so an unchanged one isn't saved again.
     saved: SavedPlayer,
     /// The Queue's version as last published.
@@ -317,6 +371,8 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
             random: None,
             rng: Rng(seed),
             published: None,
+            signal_path: None,
+            published_path: None,
             saved: SavedPlayer::default(),
             queue_version: 0,
             queue_changed: false,
@@ -386,6 +442,7 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
                     self.play_state = PlayState::Playing;
                 }
             }
+            Message::SignalPath(path) => self.signal_path = Some(path),
             Message::TrackStarted(entry) => {
                 if let Some(i) = self.index_of(entry) {
                     self.move_current(i, true);
@@ -756,6 +813,14 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
         if self.published.as_ref() != Some(&state) {
             self.sink.player_changed(&state);
             self.published = Some(state);
+        }
+        // Only the Track the engine holds has a Signal path.
+        if !self.engine_has_track {
+            self.signal_path = None;
+        }
+        if self.published_path.as_ref() != Some(&self.signal_path) {
+            self.sink.signal_path_changed(self.signal_path.as_ref());
+            self.published_path = Some(self.signal_path.clone());
         }
     }
 }

@@ -2887,11 +2887,14 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "crossbeam-channel",
+ "lofty",
+ "objc2-core-audio",
  "rejive-audio",
  "rejive-core",
  "rtrb",
  "rubato",
  "symphonia",
+ "tempfile",
 ]
 
 [[package]]
