@@ -17,6 +17,7 @@ cpal = "=0.18.2"
 crossbeam-channel = "0.5.17"
 # Audio and media features off: Rejive brings its own audio stack and media session.
 rune = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "png", "svg", "native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "edb36c63ff4b94e7f48081e252a83acafb4557e6", default-features = false }
 
 # A panic anywhere ends the app (after the panic hook logs it), so it's never left
 # running with a dead engine or writer (spec §2.3). Tests always unwind.

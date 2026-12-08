@@ -1,8 +1,11 @@
 //! Rejive's runtime wiring: the threads of spec §2.3 and the channels between
-//! them. Kept free of Rune so it can be tested on its own; `main.rs` adds the UI.
+//! them, and the window (`ui`). `main.rs` puts them together.
 
+pub mod layout;
 pub mod log;
+pub mod ui;
 
+use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::Sender;
@@ -59,11 +62,16 @@ pub fn start(output: Box<dyn AudioOutput>, sink: impl StateSink + Send + 'static
 
 /// A cloneable way to send messages to the core, for the UI to hold.
 #[derive(Clone)]
-pub struct Commands(Sender<CoreInput>);
+pub struct Commands(Arc<dyn Fn(Message) + Send + Sync>);
 
 impl Commands {
+    /// Commands that go to `send`: the core, or a test.
+    pub fn new(send: impl Fn(Message) + Send + Sync + 'static) -> Self {
+        Commands(Arc::new(send))
+    }
+
     pub fn send(&self, message: Message) {
-        let _ = self.0.send(CoreInput::Message(message));
+        (self.0)(message);
     }
 }
 
@@ -78,7 +86,10 @@ impl App {
     }
 
     pub fn commands(&self) -> Commands {
-        Commands(self.core.clone())
+        let core = self.core.clone();
+        Commands::new(move |m| {
+            let _ = core.send(CoreInput::Message(m));
+        })
     }
 
     /// Stop every thread and wait for them to finish.
