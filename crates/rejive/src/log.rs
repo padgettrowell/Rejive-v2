@@ -1,8 +1,6 @@
-//! A small rotating log file in Rejive's data folder. Panics are logged here
-//! before the process aborts (spec §2.3).
-//!
-//! The data folder is the OS one for now. Persistence foundation adds Portable
-//! mode and owns where Rejive's files live.
+//! A small rotating log file in Rejive's data folder, beside the database
+//! (inside `Rejive-data` in Portable mode). Panics are logged here before the
+//! process aborts (spec §2.3).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -15,20 +13,10 @@ const MAX_BYTES: u64 = 1024 * 1024;
 
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 
-/// The OS per-user data folder for Rejive.
-pub fn data_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Rejive"))
-    } else {
-        std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library/Application Support/Rejive"))
-    }
-}
-
 /// Open the log, rotating it if it's grown too big, and log every panic to it.
 /// Logging is best-effort: if the folder can't be written, Rejive runs without it.
-pub fn init() {
-    if let Some(file) = data_dir().and_then(|dir| open(dir).ok()) {
+pub fn init(dir: Option<PathBuf>) {
+    if let Some(file) = dir.and_then(|dir| open(dir).ok()) {
         let _ = LOG.set(Mutex::new(file));
     }
     let default_hook = std::panic::take_hook();

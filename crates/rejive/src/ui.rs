@@ -14,7 +14,9 @@ use rune::{
 use rune_kit::{Kit, Slider, SplitPane};
 
 use crate::Commands;
-use crate::layout::{Arrangement, Layout, LayoutStore, Placement, restore_placement};
+use crate::layout::{
+    Arrangement, Layout, LayoutStore, Placement, fit_on_screen, restore_placement,
+};
 
 /// The window, ready to run, laid out as `store` last saved it. Connect it to
 /// the core with [`Ui::connect`].
@@ -23,50 +25,62 @@ pub fn app(store: Box<dyn LayoutStore>) -> App<Ui> {
     let launch = layout.clone();
     let window = WindowSlot::default();
     let slot = window.clone();
-    let app = App::new(AppSpec {
+    let size = launch_size(&layout);
+    let mut app = App::new(AppSpec {
         poll: Some(poll),
         on_key: Some(on_key),
-        min_size: Some(MIN_SIZE),
-        ..AppSpec::new("Rejive", DEFAULT_SIZE, Ui::default, view)
-    })
-    .init(move || Ui {
-        layout,
-        store: Some(store),
-        window_size: DEFAULT_SIZE,
-        window,
-        ..Ui::default()
-    })
-    .on_key_capture(on_key_capture)
-    .on_placement(placed)
-    .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
-    .on_window(move |handle| {
-        let first = slot.0.lock().unwrap().replace(handle.clone()).is_none();
-        if first {
-            place_at_launch(handle, &launch);
-        }
-    })
-    .menu_item(
-        MenuItem::new("Settings…", |_: &mut Ui, tx| open_settings(tx))
-            .id("settings")
-            .key_equivalent(shortcut("mod+,"))
+        min_size: Some(launch_min_size(&layout)),
+        ..AppSpec::new("Rejive", size, Ui::default, view)
+    });
+    // Opened where it was left, so it never shows centred first. Whether that
+    // spot is still on a screen can only be checked once the window exists.
+    if let Some(p) = layout.placement {
+        app = app.logical_position((p.x, p.y));
+    }
+    let app = app
+        .init(move || Ui {
+            // Opening as the mini player: showing a panel returns to the full size.
+            full_size: layout
+                .placement
+                .filter(|_| layout.is_mini())
+                .map(|p| (p.width as f32, p.height as f32)),
+            layout,
+            store: Some(store),
+            window_size: size,
+            window,
+            ..Ui::default()
+        })
+        .on_key_capture(on_key_capture)
+        .on_placement(placed)
+        .titlebar(Titlebar::new(TITLEBAR_HEIGHT))
+        .on_window(move |handle| {
+            let first = slot.0.lock().unwrap().replace(handle.clone()).is_none();
+            if first {
+                place_at_launch(handle, &launch);
+            }
+        })
+        .menu_item(
+            MenuItem::new("Settings…", |_: &mut Ui, tx| open_settings(tx))
+                .id("settings")
+                .key_equivalent(shortcut("mod+,"))
+                .keys_first(),
+        )
+        .menu_item(
+            MenuItem::new("Queue", |ui: &mut Ui, tx| {
+                ui.change_panels(|l| l.queue = !l.queue, tx)
+            })
+            .menu("View")
+            .key_equivalent(shortcut("mod+1"))
             .keys_first(),
-    )
-    .menu_item(
-        MenuItem::new("Queue", |ui: &mut Ui, tx| {
-            ui.change_panels(|l| l.queue = !l.queue, tx)
-        })
-        .menu("View")
-        .key_equivalent(shortcut("mod+1"))
-        .keys_first(),
-    )
-    .menu_item(
-        MenuItem::new("Library", |ui: &mut Ui, tx| {
-            ui.change_panels(|l| l.library = !l.library, tx)
-        })
-        .menu("View")
-        .key_equivalent(shortcut("mod+2"))
-        .keys_first(),
-    );
+        )
+        .menu_item(
+            MenuItem::new("Library", |ui: &mut Ui, tx| {
+                ui.change_panels(|l| l.library = !l.library, tx)
+            })
+            .menu("View")
+            .key_equivalent(shortcut("mod+2"))
+            .keys_first(),
+        );
     // macOS: closing hides the window and playback carries on; the Dock icon
     // brings it back and Cmd+Q quits. Windows: closing quits (spec §6.9).
     if cfg!(target_os = "macos") {
@@ -80,31 +94,58 @@ fn shortcut(chord: &str) -> rune::Shortcut {
     chord.parse().expect("a valid shortcut")
 }
 
-/// Put the window back where it was, if that's still on a screen, sized for
-/// the panels it shows, and on top if it was.
+/// The size the window opens at: as it was left, or the mini player's height
+/// at that width.
+pub fn launch_size(layout: &Layout) -> (f32, f32) {
+    let (width, height) = layout
+        .placement
+        .map_or(DEFAULT_SIZE, |p| (p.width as f32, p.height as f32));
+    if layout.is_mini() {
+        (width, MINI_HEIGHT)
+    } else {
+        (width, height)
+    }
+}
+
+/// The smallest the window may be as it opens. The mini player's own size, so
+/// the OS never makes it taller first (and moves it up to fit); it's pinned
+/// there once the window exists.
+pub fn launch_min_size(layout: &Layout) -> (f32, f32) {
+    if layout.is_mini() {
+        launch_size(layout)
+    } else {
+        MIN_SIZE
+    }
+}
+
+/// Once the window exists: on top if it was, the mini player pinned to its
+/// size, and centred if the spot it was left in is no longer on a screen.
 fn place_at_launch(window: &WindowHandle, layout: &Layout) {
     window.set_always_on_top(layout.always_on_top);
-    let screens: Vec<Placement> = rune::displays()
-        .iter()
-        .map(|d| Placement {
-            x: f64::from(d.position.0) / d.scale,
-            y: f64::from(d.position.1) / d.scale,
-            width: f64::from(d.size.0) / d.scale,
-            height: f64::from(d.size.1) / d.scale,
-        })
-        .collect();
-    let restored = restore_placement(layout.placement, &screens);
-    let (width, height) = restored.map_or(DEFAULT_SIZE, |p| (p.width as f32, p.height as f32));
-    if let Some(p) = restored {
-        window.set_logical_position((p.x, p.y));
-    }
     if layout.is_mini() {
-        let mini = (width, MINI_HEIGHT);
+        let mini = launch_size(layout);
         window.set_size_limits(Some(mini), Some(mini));
-        window.resize(mini);
-    } else if restored.is_some() {
-        window.resize((width, height));
     }
+    let screens = screens(|d| (d.position, d.size));
+    if layout.placement.is_some() && restore_placement(layout.placement, &screens).is_none() {
+        window.center();
+    }
+}
+
+/// Every screen, in logical points: the part of each that `area` picks.
+fn screens(area: impl Fn(&rune::Display) -> ((i32, i32), (u32, u32))) -> Vec<Placement> {
+    rune::displays()
+        .iter()
+        .map(|d| {
+            let ((x, y), (width, height)) = area(d);
+            Placement {
+                x: f64::from(x) / d.scale,
+                y: f64::from(y) / d.scale,
+                width: f64::from(width) / d.scale,
+                height: f64::from(height) / d.scale,
+            }
+        })
+        .collect()
 }
 
 /// Open the Settings window, or bring it forward (spec §6.6).
@@ -151,16 +192,14 @@ fn placed(ui: &mut Ui, placement: rune::WindowPlacement, _: &mut Tx) -> bool {
     let (x, y) = placement.logical_position();
     let (width, height) = placement.logical_content_size();
     ui.window_size = (width, height);
-    if !ui.layout.is_mini() {
-        ui.change_layout(|l| {
-            l.placement = Some(Placement {
-                x,
-                y,
-                width: f64::from(width),
-                height: f64::from(height),
-            })
-        });
-    }
+    ui.change_layout(|l| {
+        l.moved_to(Placement {
+            x,
+            y,
+            width: f64::from(width),
+            height: f64::from(height),
+        })
+    });
     false
 }
 
@@ -276,6 +315,25 @@ impl Ui {
             (true, false) => {
                 let full = self.full_size.take().unwrap_or(DEFAULT_SIZE);
                 tx.set_window_size_limits(Some(MIN_SIZE), None);
+                // Growing from the mini player docked low on the screen. macOS
+                // keeps the bottom edge as a window grows, so it grows upward
+                // and stays on screen by itself. Windows keeps the top edge, so
+                // the window moves up first to keep it all on screen.
+                if cfg!(windows)
+                    && let Some(at) = self.layout.placement
+                {
+                    let grown = Placement {
+                        width: f64::from(full.0),
+                        height: f64::from(full.1),
+                        ..at
+                    };
+                    let fitted = fit_on_screen(grown, &screens(|d| d.work_area()));
+                    if fitted.y != at.y
+                        && let Some(window) = self.window.0.lock().unwrap().as_ref()
+                    {
+                        window.set_logical_position((fitted.x, fitted.y));
+                    }
+                }
                 tx.resize_window(full);
             }
             _ => {}

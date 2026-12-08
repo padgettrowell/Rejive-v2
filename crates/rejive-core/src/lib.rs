@@ -93,6 +93,9 @@ pub enum Message {
     TrackMissing(EntryId),
     /// From the engine: the Current Track couldn't be played.
     PlaybackError(String),
+    /// From the database writer: a change wasn't saved. Logged where it
+    /// happened; shown to the user once the panels can show errors.
+    SaveFailed(String),
 }
 
 /// A command for the player engine.
@@ -289,6 +292,7 @@ impl<P: Player, S: StateSink> Core<P, S> {
                 self.engine_has_track = false;
                 self.play_state = PlayState::Stopped;
             }
+            Message::SaveFailed(_) => {}
             Message::Pause => {
                 if self.play_state == PlayState::Playing {
                     self.player.send(PlayerCommand::Pause);

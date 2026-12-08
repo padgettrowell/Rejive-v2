@@ -8,9 +8,11 @@ publish.workspace = true
 [dependencies]
 rejive-core = { path = "../rejive-core" }
 rejive-audio = { path = "../rejive-audio" }
+rejive-library = { path = "../rejive-library" }
 crossbeam-channel.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 rejive-audio = { path = "../rejive-audio", features = ["test-support"] }
