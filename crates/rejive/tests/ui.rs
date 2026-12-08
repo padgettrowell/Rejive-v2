@@ -368,3 +368,41 @@ fn the_shortcuts_work_after_a_button_was_clicked() {
         [Message::Pause, Message::Seek(Duration::from_secs(15))]
     );
 }
+
+#[test]
+fn the_window_opens_at_its_saved_size_or_the_mini_players() {
+    use rejive::layout::Placement;
+    let placed = Some(Placement {
+        x: 600.0,
+        y: 680.0,
+        width: 400.0,
+        height: 725.0,
+    });
+    let mini = |placement| rejive::layout::Layout {
+        queue: false,
+        library: false,
+        placement,
+        ..Default::default()
+    };
+    assert_eq!(ui::launch_size(&Default::default()), (340.0, 480.0));
+    assert_eq!(
+        ui::launch_size(&rejive::layout::Layout {
+            placement: placed,
+            ..Default::default()
+        }),
+        (400.0, 725.0)
+    );
+    assert_eq!(ui::launch_size(&mini(placed)), (400.0, 296.0));
+    assert_eq!(ui::launch_size(&mini(None)), (340.0, 296.0));
+}
+
+#[test]
+fn the_mini_player_opens_with_its_own_minimum_so_it_is_never_made_taller_first() {
+    let mini = rejive::layout::Layout {
+        queue: false,
+        library: false,
+        ..Default::default()
+    };
+    assert_eq!(ui::launch_min_size(&mini), (340.0, 296.0));
+    assert_eq!(ui::launch_min_size(&Default::default()), (340.0, 480.0));
+}
