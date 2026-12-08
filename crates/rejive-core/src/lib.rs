@@ -6,6 +6,7 @@
 //! creates threads; the `rejive` binary runs it on the core thread (spec §2.3).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Identifies one entry in the Queue. The same file can be queued twice, so the
@@ -13,25 +14,70 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EntryId(pub u64);
 
+/// A Track: its file and the tags shown for it, as read when it was queued
+/// (spec §4.2), or as cached in the Queue and Playlists (spec §5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub path: PathBuf,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    /// `None` when the file couldn't be read.
+    pub duration: Option<Duration>,
+}
+
+impl Track {
+    /// A Track whose tags haven't been read: titled by its file name.
+    pub fn from_path(path: PathBuf) -> Self {
+        Track {
+            title: title_from_path(&path),
+            path,
+            artist: String::new(),
+            album: String::new(),
+            duration: None,
+        }
+    }
+}
+
 /// A Track lined up in the Queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueEntry {
     pub id: EntryId,
     pub path: PathBuf,
     pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: Option<Duration>,
     /// The file has gone: the entry stays in the Queue but is skipped.
     pub missing: bool,
 }
 
 impl QueueEntry {
-    /// An entry for a file whose tags haven't been read: titled by its file name.
-    pub fn from_path(id: EntryId, path: PathBuf) -> Self {
-        let title = title_from_path(&path);
+    pub fn new(id: EntryId, track: Track) -> Self {
         QueueEntry {
             id,
-            path,
-            title,
+            path: track.path,
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            duration: track.duration,
             missing: false,
+        }
+    }
+
+    /// An entry for a file whose tags haven't been read: titled by its file name.
+    pub fn from_path(id: EntryId, path: PathBuf) -> Self {
+        QueueEntry::new(id, Track::from_path(path))
+    }
+
+    /// The Track this entry plays.
+    pub fn track(&self) -> Track {
+        Track {
+            path: self.path.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration: self.duration,
         }
     }
 }
@@ -62,8 +108,8 @@ pub struct PlayerState {
 /// Everything that can happen to the core, in the order it arrived.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
-    /// Append these files to the Queue.
-    Enqueue(Vec<PathBuf>),
+    /// Append these Tracks to the Queue.
+    Enqueue(Vec<Track>),
     /// Start or resume the Current Track.
     Play,
     /// Pause the Current Track where it is.
@@ -96,6 +142,17 @@ pub enum Message {
     /// From the database writer: a change wasn't saved. Logged where it
     /// happened; shown to the user once the panels can show errors.
     SaveFailed(String),
+    /// Make this entry the Current Track and play it from the top.
+    PlayEntry(EntryId),
+    /// Take these entries out of the Queue. Removing the Current Track moves
+    /// on to the next one left, playing it if Rejive was playing.
+    Remove(Vec<EntryId>),
+    /// Move these entries, keeping their Queue order, to just before
+    /// `before` (or the end, for `None`).
+    Move {
+        entries: Vec<EntryId>,
+        before: Option<EntryId>,
+    },
     /// Rejive is quitting: save the final position (spec §2.3).
     Quit,
 }
@@ -133,6 +190,15 @@ pub trait Player {
 /// Where the core publishes state changes (the UI, later the media session).
 pub trait StateSink {
     fn player_changed(&mut self, state: &PlayerState);
+    fn queue_changed(&mut self, queue: &QueueView);
+}
+
+/// The Queue as published: shared, so sending it copies nothing, with a
+/// version that rises on every change, for the UI's virtual rows (spec §2.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueView {
+    pub entries: Arc<[QueueEntry]>,
+    pub version: u64,
 }
 
 /// Where the core saves what must survive a restart (spec §5.4). Calls return
@@ -165,17 +231,10 @@ impl Default for SavedPlayer {
     }
 }
 
-/// A Queue entry as saved: its path and cached tags.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedEntry {
-    pub path: PathBuf,
-    pub title: String,
-}
-
 /// Everything restored at launch (spec §5.5).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Saved {
-    pub queue: Vec<SavedEntry>,
+    pub queue: Vec<Track>,
     pub player: SavedPlayer,
 }
 
@@ -207,6 +266,10 @@ pub struct Core<P, S, D> {
     published: Option<PlayerState>,
     /// The Player settings last saved, so an unchanged one isn't saved again.
     saved: SavedPlayer,
+    /// The Queue's version as last published.
+    queue_version: u64,
+    /// The Queue changed since it was last published.
+    queue_changed: bool,
 }
 
 /// Random's state: the pick to follow the Current Track, and the Tracks
@@ -255,22 +318,20 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
             rng: Rng(seed),
             published: None,
             saved: SavedPlayer::default(),
+            queue_version: 0,
+            queue_changed: false,
         }
     }
 
     /// Pick up where the last launch left off: the Queue, and the Current
     /// Track at its position, paused. Rejive never autoplays (spec §5.5).
     pub fn restore(&mut self, saved: Saved) {
-        for entry in saved.queue {
+        for track in saved.queue {
             let id = EntryId(self.next_id);
             self.next_id += 1;
-            self.queue.push(QueueEntry {
-                id,
-                path: entry.path,
-                title: entry.title,
-                missing: false,
-            });
+            self.queue.push(QueueEntry::new(id, track));
         }
+        self.queue_changed = true;
         let player = saved.player;
         self.current = player.current.filter(|&i| i < self.queue.len());
         if self.current.is_none() && !self.queue.is_empty() {
@@ -291,16 +352,21 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
         // These save the position whatever else changed.
         let position_matters = matches!(
             message,
-            Message::Seek(_) | Message::Pause | Message::TrackStarted(_) | Message::Quit
+            Message::Seek(_)
+                | Message::Pause
+                | Message::TrackStarted(_)
+                | Message::PlayEntry(_)
+                | Message::Quit
         );
         match message {
-            Message::Enqueue(paths) => {
+            Message::Enqueue(tracks) => {
                 let was_empty = self.queue.is_empty();
-                for path in paths {
+                for track in tracks {
                     let id = EntryId(self.next_id);
                     self.next_id += 1;
-                    self.queue.push(QueueEntry::from_path(id, path));
+                    self.queue.push(QueueEntry::new(id, track));
                 }
+                self.queue_changed = true;
                 if was_empty && !self.queue.is_empty() {
                     self.current = Some(0);
                     self.play_state = PlayState::Paused;
@@ -363,6 +429,15 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
                 }
             }
             Message::Shuffle => self.shuffle(),
+            Message::PlayEntry(id) => {
+                if let Some(i) = self.index_of(id) {
+                    self.move_current(i, true);
+                    self.play_state = PlayState::Playing;
+                    self.start_current();
+                }
+            }
+            Message::Remove(ids) => self.remove(&ids),
+            Message::Move { entries, before } => self.move_entries(&entries, before),
             Message::SetVolume(volume) => {
                 self.volume = volume.clamp(0.0, 1.0);
                 self.player.send(PlayerCommand::SetVolume(self.volume));
@@ -442,9 +517,77 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
         }
         self.queue.insert(0, current);
         self.current = Some(0);
+        self.queue_changed = true;
         self.store.save_queue(&self.queue);
         if self.engine_has_track {
             self.send_next();
+        }
+    }
+
+    fn move_entries(&mut self, ids: &[EntryId], before: Option<EntryId>) {
+        let current = self.current.map(|i| self.queue[i].id);
+        // Before one of those moving: before the first that stays after it.
+        let anchor = before.and_then(|b| {
+            let at = self.index_of(b)?;
+            self.queue[at..]
+                .iter()
+                .find(|e| !ids.contains(&e.id))
+                .map(|e| e.id)
+        });
+        let (moving, mut staying): (Vec<QueueEntry>, Vec<QueueEntry>) = self
+            .queue
+            .iter()
+            .cloned()
+            .partition(|e| ids.contains(&e.id));
+        let at = anchor
+            .and_then(|a| staying.iter().position(|e| e.id == a))
+            .unwrap_or(staying.len());
+        staying.splice(at..at, moving);
+        if staying == self.queue {
+            return;
+        }
+        self.queue = staying;
+        self.current = current.and_then(|c| self.index_of(c));
+        self.queue_changed = true;
+        self.store.save_queue(&self.queue);
+        if self.engine_has_track {
+            self.send_next();
+        }
+    }
+
+    fn remove(&mut self, ids: &[EntryId]) {
+        let gone = |e: &QueueEntry| ids.contains(&e.id);
+        let current = self.current.map(|i| self.queue[i].id);
+        let removing_current = current.is_some_and(|c| ids.contains(&c));
+        // The first playable Track after the Current one that stays.
+        let successor = self.current.and_then(|i| {
+            self.queue[i + 1..]
+                .iter()
+                .find(|e| !gone(e) && !e.missing)
+                .map(|e| e.id)
+        });
+        let before = self.queue.len();
+        self.queue.retain(|e| !gone(e));
+        if self.queue.len() == before {
+            return;
+        }
+        self.queue_changed = true;
+        self.store.save_queue(&self.queue);
+        if let Some(random) = self.random.as_mut() {
+            random.history.retain(|id| !ids.contains(id));
+            random.pick = random.pick.filter(|id| !ids.contains(id));
+        }
+        if !removing_current {
+            self.current = current.and_then(|c| self.index_of(c));
+            if self.engine_has_track {
+                self.send_next();
+            }
+            return;
+        }
+        self.current = None;
+        match successor.and_then(|id| self.index_of(id)) {
+            Some(j) => self.change_track(j, false),
+            None => self.stop_at_the_top(),
         }
     }
 
@@ -535,6 +678,7 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
             return;
         };
         self.queue[i].missing = true;
+        self.queue_changed = true;
         if self.current != Some(i) {
             // It was lined up to follow: line up the one after instead.
             self.lined_up = None;
@@ -596,6 +740,13 @@ impl<P: Player, S: StateSink, D: Persistence> Core<P, S, D> {
     }
 
     fn publish(&mut self) {
+        if std::mem::take(&mut self.queue_changed) {
+            self.queue_version += 1;
+            self.sink.queue_changed(&QueueView {
+                entries: self.queue.as_slice().into(),
+                version: self.queue_version,
+            });
+        }
         let state = PlayerState {
             current: self.current.map(|i| self.queue[i].clone()),
             play_state: self.play_state,
